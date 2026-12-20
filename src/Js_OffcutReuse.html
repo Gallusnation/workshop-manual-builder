@@ -1,0 +1,845 @@
+<script>
+  // =========================================================================
+  // STAGE 3 & 4: SMART OFFCUT REUSE + ONE-CLICK CAPTURE & RACK DEDUCTION
+  // =========================================================================
+  const USE_OFFCUTS_PREF_KEY = 'wm_use_offcuts_in_opt_v1';
+  const DEDUCTED_OFFCUTS_KEY_PREFIX = 'wm_deducted_offcuts_v1::';
+  const OFFCUT_DIM_TOL_MM = 1.0;
+  const MIN_CAPTURE_LINEAR_MM = 50;
+  const MIN_CAPTURE_SHEET_MM = 80;
+
+  let useWorkshopOffcuts = loadUseOffcutsPref();
+  let offcutActionRegistry = {};
+
+  function loadUseOffcutsPref() {
+    try {
+      return window.localStorage.getItem(USE_OFFCUTS_PREF_KEY) === '1';
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function toggleUseWorkshopOffcuts(checked) {
+    useWorkshopOffcuts = Boolean(checked);
+    try {
+      window.localStorage.setItem(USE_OFFCUTS_PREF_KEY, useWorkshopOffcuts ? '1' : '0');
+    } catch (e) {}
+    if (typeof renderAllCuttingViews === 'function') {
+      renderAllCuttingViews();
+    }
+  }
+
+  // Keep cutting lists synced if cloud offcuts finish loading or are edited
+  (function hookOffcutsRenderSync() {
+    if (typeof renderOffcutsView !== 'function') return;
+    const origRenderOffcutsView = renderOffcutsView;
+    renderOffcutsView = function () {
+      origRenderOffcutsView.apply(this, arguments);
+      if (typeof currentBlueprint !== 'undefined' && currentBlueprint && typeof renderAllCuttingViews === 'function') {
+        renderAllCuttingViews();
+      }
+    };
+  })();
+
+  // =========================================================================
+  // 1. ACTIVE PROJECT KEYS, ACTION REGISTRY & DEDUCTION STORAGE
+  // =========================================================================
+  function getActiveProjectKey() {
+    if (typeof currentProjectId !== 'undefined' && currentProjectId) {
+      return String(currentProjectId);
+    }
+    const title = (typeof currentBlueprint !== 'undefined' && currentBlueprint && currentBlueprint.project && currentBlueprint.project.title)
+      ? String(currentBlueprint.project.title)
+      : 'unsaved';
+    return 'local_' + title.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 60);
+  }
+
+  function getActiveProjectTitle() {
+    return (typeof currentBlueprint !== 'undefined' && currentBlueprint && currentBlueprint.project && currentBlueprint.project.title)
+      ? String(currentBlueprint.project.title).trim()
+      : 'Workshop Project';
+  }
+
+  function resetOffcutActionRegistry() {
+    offcutActionRegistry = {};
+  }
+
+  function registerOffcutAction(key, payload) {
+    offcutActionRegistry[key] = payload;
+    return key;
+  }
+
+  function buildCaptureCutKey(type, material, partIds, dimTag) {
+    const sortedIds = [...(partIds || [])].map(String).sort().join(',');
+    return `${type}|${String(material || '').trim().toLowerCase()}|${dimTag}|${sortedIds}`.slice(0, 160);
+  }
+
+  function isOffcutAlreadySaved(cutKey) {
+    if (!cutKey) return false;
+    const activeKey = getActiveProjectKey();
+    return getAvailableOffcutList().some(item =>
+      item.sourceProjectId === activeKey && item.sourceCutKey === cutKey
+    );
+  }
+
+  function getDeductedOffcutsForActiveProject() {
+    const storageKey = DEDUCTED_OFFCUTS_KEY_PREFIX + getActiveProjectKey();
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function saveDeductedOffcutsForActiveProject(list) {
+    const storageKey = DEDUCTED_OFFCUTS_KEY_PREFIX + getActiveProjectKey();
+    try {
+      if (!list || !list.length) {
+        window.localStorage.removeItem(storageKey);
+      } else {
+        window.localStorage.setItem(storageKey, JSON.stringify(list));
+      }
+    } catch (e) {}
+  }
+
+  // =========================================================================
+  // 2. ONE-CLICK OFFCUT CAPTURE & RACK DEDUCTION HANDLERS
+  // =========================================================================
+  function createCapturedOffcutItem(payload) {
+    const activeKey = getActiveProjectKey();
+    const projectTitle = getActiveProjectTitle();
+    const type = payload.type === 'sheet' ? 'sheet' : 'linear';
+    const category = typeof inferOffcutCategory === 'function'
+      ? inferOffcutCategory(payload.material, type)
+      : (type === 'sheet' ? 'sheet' : 'other');
+
+    return sanitizeOffcutItem({
+      id: makeOffcutId(),
+      category,
+      type,
+      material: payload.material,
+      length: payload.length,
+      width: payload.width,
+      thickness: payload.thickness,
+      qty: 1,
+      note: `Offcut from ${projectTitle}`.slice(0, 120),
+      sourceProjectId: activeKey,
+      sourceCutKey: payload.cutKey,
+      updatedAt: new Date().toISOString()
+    });
+  }
+
+  function captureOffcutFromAction(btnEl) {
+    const key = btnEl.getAttribute('data-action-key');
+    const payload = offcutActionRegistry[key];
+    if (!payload) return;
+
+    if (isOffcutAlreadySaved(payload.cutKey)) {
+      showToast('This offcut is already saved in your rack');
+      return;
+    }
+
+    const item = createCapturedOffcutItem(payload);
+    if (!item) {
+      showToast('Could not save offcut — check dimensions', true);
+      return;
+    }
+
+    offcutsInventory.unshift(item);
+    scheduleOffcutsCloudSave();
+
+    const dimLabel = item.type === 'sheet'
+      ? `${formatMm(item.length)}×${formatMm(item.width)}mm`
+      : `${formatMm(item.length)}mm`;
+    showToast(`Saved ${dimLabel} ${item.material} offcut to rack`);
+  }
+
+  function deductOffcutFromRack(btnEl) {
+    const key = btnEl.getAttribute('data-action-key');
+    const payload = offcutActionRegistry[key];
+    if (!payload) return;
+
+    const rackIdx = offcutsInventory.findIndex(x => x.id === payload.offcutId);
+    const rackItem = rackIdx !== -1 ? offcutsInventory[rackIdx] : null;
+    if (!rackItem) {
+      showToast('Offcut was already removed from your rack', true);
+      renderAllCuttingViews();
+      return;
+    }
+
+    const isSheet = payload.type === 'sheet';
+    const pieceDims = isSheet
+      ? `${formatMm(payload.sheetW)}×${formatMm(payload.sheetH)}mm`
+      : `${formatMm(payload.stockLength)}mm`;
+
+    const hasUsableLeftover = payload.leftoverCapture && !isOffcutAlreadySaved(payload.leftoverCapture.cutKey);
+    const leftoverLine = hasUsableLeftover
+      ? (isSheet
+        ? `\n• Remaining ${formatMm(payload.leftoverCapture.length)}×${formatMm(payload.leftoverCapture.width)}mm offcut will be saved back to your rack.`
+        : `\n• Remaining ${formatMm(payload.leftoverCapture.length)}mm offcut will be saved back to your rack.`)
+      : '';
+
+    const partCount = (payload.partIds || []).length;
+    const ok = confirm(
+      `Deduct 1× ${payload.material} (${pieceDims}) from your Offcuts Rack?\n\n` +
+      `• All ${partCount} cut${partCount === 1 ? '' : 's'} on this piece will be ticked as complete.` +
+      leftoverLine
+    );
+    if (!ok) return;
+
+    // Snapshot original item for safe Undo
+    const originalItem = { ...rackItem, qty: 1 };
+
+    // 1. Deduct 1x from global rack inventory
+    if (rackItem.qty > 1) {
+      rackItem.qty -= 1;
+      rackItem.updatedAt = new Date().toISOString();
+    } else {
+      offcutsInventory.splice(rackIdx, 1);
+    }
+
+    // 2. Optionally log reusable leftover back into rack (loop-guarded by sourceProjectId)
+    let createdLeftoverId = null;
+    if (hasUsableLeftover) {
+      const leftoverItem = createCapturedOffcutItem(payload.leftoverCapture);
+      if (leftoverItem) {
+        offcutsInventory.unshift(leftoverItem);
+        createdLeftoverId = leftoverItem.id;
+      }
+    }
+
+    // 3. Tick all cuts on this piece as complete
+    (payload.partIds || []).forEach(id => cutPartIds.add(id));
+    if (typeof persistCutProgressLocal === 'function') persistCutProgressLocal();
+    if (typeof cutProgressDirty !== 'undefined') cutProgressDirty = true;
+
+    // 4. Pin the deducted bar/sheet locally so mid-build Buy counts stay stable
+    const pins = getDeductedOffcutsForActiveProject();
+    pins.push({
+      deductId: 'ded_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5),
+      type: payload.type,
+      groupKey: payload.groupKey,
+      material: payload.material,
+      offcutId: payload.offcutId,
+      originalItem,
+      createdLeftoverId,
+      partIds: [...(payload.partIds || [])],
+      snapshot: payload.snapshot,
+      deductedAt: new Date().toISOString()
+    });
+    saveDeductedOffcutsForActiveProject(pins);
+
+    // 5. Persist & sync rack (auto-triggers renderAllCuttingViews via hook)
+    scheduleOffcutsCloudSave();
+    showToast(createdLeftoverId
+      ? 'Offcut deducted, cuts ticked & leftover saved to rack'
+      : 'Offcut deducted from rack & cuts ticked'
+    );
+  }
+
+  function undoDeductedOffcut(btnEl) {
+    const deductId = btnEl.getAttribute('data-deduct-id');
+    const pins = getDeductedOffcutsForActiveProject();
+    const idx = pins.findIndex(p => p.deductId === deductId);
+    if (idx === -1) return;
+
+    const pin = pins[idx];
+    const orig = pin.originalItem;
+    const dims = orig
+      ? (orig.type === 'sheet' ? `${formatMm(orig.length)}×${formatMm(orig.width)}mm` : `${formatMm(orig.length)}mm`)
+      : '';
+
+    if (!confirm(`Restore 1× ${pin.material} (${dims}) back to your Offcuts Rack?`)) return;
+
+    if (orig) {
+      const existing = offcutsInventory.find(x => x.id === pin.offcutId);
+      if (existing) {
+        existing.qty = Math.min(99, (existing.qty || 1) + 1);
+        existing.updatedAt = new Date().toISOString();
+      } else {
+        const restored = sanitizeOffcutItem({ ...orig, id: pin.offcutId, qty: 1, updatedAt: new Date().toISOString() });
+        if (restored) offcutsInventory.unshift(restored);
+      }
+    }
+
+    if (pin.createdLeftoverId) {
+      offcutsInventory = offcutsInventory.filter(x => x.id !== pin.createdLeftoverId);
+    }
+
+    pins.splice(idx, 1);
+    saveDeductedOffcutsForActiveProject(pins);
+
+    scheduleOffcutsCloudSave();
+    showToast('Offcut restored to rack');
+  }
+
+  // =========================================================================
+  // 3. MATERIAL FAMILY & PROFILE MATCHING (WITH ACTIVE-PROJECT LOOP GUARD)
+  // =========================================================================
+  function normalizeMaterialFamily(materialStr, partType) {
+    const raw = String(materialStr || '').toLowerCase().trim();
+    if (!raw) return 'unspecified';
+
+    if (partType === 'sheet') {
+      if (/\b(birch|baltic)\b/.test(raw) && /\b(ply|plywood|birch)\b/.test(raw)) return 'birch_ply';
+      if (/\bmarine\b/.test(raw) && /\b(ply|plywood)\b/.test(raw)) return 'marine_ply';
+      if (/\b(structural|sply)\b/.test(raw) && /\b(ply|plywood|sply)\b/.test(raw)) return 'structural_ply';
+      if (/\bhardwood\b/.test(raw) && /\b(ply|plywood)\b/.test(raw)) return 'hardwood_ply';
+      if (/\bsoftwood\b/.test(raw) && /\b(ply|plywood)\b/.test(raw)) return 'softwood_ply';
+      if (/\b(ply|plywood|multiplex)\b/.test(raw)) return 'plywood';
+      if (/\b(mr\s*mdf|moisture[\s-]*resistant\s*mdf)\b/.test(raw)) return 'mr_mdf';
+      if (/\bmdf\b/.test(raw)) return 'mdf';
+      if (/\bosb[23]?\b/.test(raw)) return 'osb';
+      if (/\b(chipboard|particle\s*board)\b/.test(raw)) return 'chipboard';
+      if (/\b(melamine|mfc)\b/.test(raw)) return 'melamine';
+      if (/\bhardboard\b/.test(raw)) return 'hardboard';
+    } else {
+      if (/\bcls\b/.test(raw)) return 'cls';
+      if (/\bc24\b/.test(raw)) return 'c24';
+      if (/\bc16\b/.test(raw)) return 'c16';
+      if (/\b(pse|par|planed)\b/.test(raw)) return 'pse';
+      if (/\b(treated|tanalised|pressure[\s-]*treated)\b/.test(raw) && /\bbattens?\b/.test(raw)) return 'treated_batten';
+      if (/\broof(ing)?\b/.test(raw) && /\bbattens?\b/.test(raw)) return 'roof_batten';
+      if (/\bbattens?\b/.test(raw)) return 'batten';
+      if (/\b(timber\s*stop|door\s*stop|stop\s*bead)\b/.test(raw)) return 'timber_stop';
+      if (/\boak\b/.test(raw)) return 'oak';
+      if (/\bbeech\b/.test(raw)) return 'beech';
+      if (/\bwalnut\b/.test(raw)) return 'walnut';
+      if (/\b(t\s*&\s*g|tongue\s*(?:&|and)\s*groove|cladding|matchboard)\b/.test(raw)) return 'cladding';
+      if (/\b(pine|redwood|whitewood|spruce)\b/.test(raw)) return 'softwood';
+    }
+
+    const cleaned = raw
+      .replace(/\([^)]*\)/g, ' ')
+      .replace(/\b\d+(?:\.\d+)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:mm|cm|m)?\b/g, ' ')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:mm|cm|m|ft|")\b/g, ' ')
+      .replace(/\b(timber|wood|board|sheet|panel|slab|worktop|studwork|studs?|rails?|standard|uk|solid)\b/g, ' ')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+
+    return cleaned || raw;
+  }
+
+  function materialFamiliesMatch(famA, famB) {
+    if (famA === famB) return true;
+    if (famA === 'batten' && famB.endsWith('_batten')) return true;
+    if (famB === 'batten' && famA.endsWith('_batten')) return true;
+    return false;
+  }
+
+  function getAvailableOffcutList() {
+    return (typeof offcutsInventory !== 'undefined' && Array.isArray(offcutsInventory))
+      ? offcutsInventory
+      : [];
+  }
+
+  function findMatchingLinearOffcutUnits(material, widthMm, thicknessMm, consumedUnitKeys) {
+    const activeKey = getActiveProjectKey();
+    const targetFam = normalizeMaterialFamily(material, 'linear');
+    const targetCS = [Number(widthMm), Number(thicknessMm)].sort((a, b) => b - a);
+    const units = [];
+
+    getAvailableOffcutList().forEach(item => {
+      if (item.type !== 'linear') return;
+      // Loop guard: never feed leftovers created by this project back into itself
+      if (activeKey && item.sourceProjectId && item.sourceProjectId === activeKey) return;
+
+      const itemCS = [Number(item.width), Number(item.thickness)].sort((a, b) => b - a);
+      if (Math.abs(itemCS[0] - targetCS[0]) > OFFCUT_DIM_TOL_MM) return;
+      if (Math.abs(itemCS[1] - targetCS[1]) > OFFCUT_DIM_TOL_MM) return;
+
+      const itemFam = normalizeMaterialFamily(item.material, 'linear');
+      if (!materialFamiliesMatch(targetFam, itemFam)) return;
+
+      const qty = Math.max(1, Math.round(Number(item.qty) || 1));
+      for (let u = 1; u <= qty; u++) {
+        const unitKey = `${item.id}#${u}`;
+        if (consumedUnitKeys && consumedUnitKeys.has(unitKey)) continue;
+        units.push({
+          unitKey,
+          offcutId: item.id,
+          unitIndex: u,
+          unitTotal: qty,
+          material: item.material,
+          length: Number(item.length),
+          width: itemCS[0],
+          thickness: itemCS[1],
+          note: item.note || ''
+        });
+      }
+    });
+
+    return units;
+  }
+
+  function findMatchingSheetOffcutUnits(material, thicknessMm, consumedUnitKeys) {
+    const activeKey = getActiveProjectKey();
+    const targetFam = normalizeMaterialFamily(material, 'sheet');
+    const targetT = Number(thicknessMm);
+    const units = [];
+
+    getAvailableOffcutList().forEach(item => {
+      if (item.type !== 'sheet') return;
+      // Loop guard: never feed leftovers created by this project back into itself
+      if (activeKey && item.sourceProjectId && item.sourceProjectId === activeKey) return;
+
+      if (Math.abs(Number(item.thickness) - targetT) > OFFCUT_DIM_TOL_MM) return;
+
+      const itemFam = normalizeMaterialFamily(item.material, 'sheet');
+      if (!materialFamiliesMatch(targetFam, itemFam)) return;
+
+      const qty = Math.max(1, Math.round(Number(item.qty) || 1));
+      const w = Math.max(Number(item.length), Number(item.width));
+      const h = Math.min(Number(item.length), Number(item.width));
+
+      for (let u = 1; u <= qty; u++) {
+        const unitKey = `${item.id}#${u}`;
+        if (consumedUnitKeys && consumedUnitKeys.has(unitKey)) continue;
+        units.push({
+          unitKey,
+          offcutId: item.id,
+          unitIndex: u,
+          unitTotal: qty,
+          material: item.material,
+          w,
+          h,
+          thickness: Number(item.thickness),
+          note: item.note || ''
+        });
+      }
+    });
+
+    return units;
+  }
+
+  function updateOffcutReuseUI(matchedPieceCount, usedPieceCount, deductedCount) {
+    const chk = document.getElementById('chkUseWorkshopOffcuts');
+    if (chk) chk.checked = useWorkshopOffcuts;
+
+    const badge = document.getElementById('offcutReuseBadge');
+    if (!badge) return;
+
+    const ded = deductedCount || 0;
+    if (useWorkshopOffcuts && (usedPieceCount > 0 || ded > 0)) {
+      const parts = [];
+      if (usedPieceCount > 0) parts.push(`Using ${usedPieceCount} of ${matchedPieceCount} rack match${matchedPieceCount === 1 ? '' : 'es'}`);
+      if (ded > 0) parts.push(`${ded} deducted`);
+      badge.textContent = parts.join(' • ');
+      badge.className = 'filter-count offcut-active';
+    } else if (ded > 0) {
+      badge.textContent = `${ded} offcut${ded === 1 ? '' : 's'} deducted • ${matchedPieceCount} rack match${matchedPieceCount === 1 ? '' : 'es'}`;
+      badge.className = 'filter-count offcut-active';
+    } else if (matchedPieceCount > 0) {
+      badge.textContent = `${matchedPieceCount} matching offcut${matchedPieceCount === 1 ? '' : 's'} in rack`;
+      badge.className = 'filter-count';
+    } else {
+      badge.textContent = '0 matching offcuts in rack';
+      badge.className = 'filter-count';
+    }
+  }
+
+  // =========================================================================
+  // 4. 1D LINEAR OFFCUT-FIRST PACKING ENGINE
+  // =========================================================================
+  function build1DOffcutBarObject(unit, cuts, kerf, idx) {
+    const orderedCuts = [...cuts].sort((a, b) => b.length - a.length);
+    const cutsTotal = orderedCuts.reduce((s, c) => s + c.length, 0);
+    const used = cutsTotal + Math.max(0, orderedCuts.length - 1) * kerf;
+    const rawRem = Math.max(0, unit.length - used);
+    const exactFit = rawRem < 0.001;
+    const sliver = (!exactFit && rawRem <= kerf) ? rawRem : 0;
+    const offcut = (exactFit || rawRem <= kerf) ? 0 : (rawRem - kerf);
+    const kerfTotal = Math.max(0, unit.length - cutsTotal - offcut);
+
+    return {
+      isOffcut: true,
+      unitKey: unit.unitKey,
+      offcutId: unit.offcutId,
+      offcutNote: unit.note,
+      offcutUnitLabel: unit.unitTotal > 1 ? `piece ${unit.unitIndex}/${unit.unitTotal}` : '',
+      index: idx + 1,
+      stockLength: unit.length,
+      endTrim: 0,
+      cuts: orderedCuts,
+      cutsTotal,
+      kerfTotal,
+      sliver,
+      offcut,
+      efficiency: unit.length > 0 ? Math.round((cutsTotal / unit.length) * 100) : 0
+    };
+  }
+
+  function run1DOffcutSubsetPass(cuts, orderedUnits, kerf) {
+    let remaining = [...cuts];
+    const usedAssignments = [];
+
+    for (let uIdx = 0; uIdx < orderedUnits.length && remaining.length > 0; uIdx++) {
+      const unit = orderedUnits[uIdx];
+      const eligible = remaining.filter(c => c.length <= unit.length + 0.0001);
+      if (!eligible.length) continue;
+
+      const groups = groupCutsByLength(eligible);
+      const counts = groups.map(g => g.items.length);
+      const take = bestSubsetForBar(groups, counts, unit.length + kerf, kerf, 12000);
+
+      const picked = [];
+      const pickedIds = new Set();
+      for (let i = 0; i < take.length; i++) {
+        for (let t = 0; t < take[i]; t++) {
+          const item = groups[i].items[t];
+          picked.push(item);
+          pickedIds.add(item.id);
+        }
+      }
+
+      if (picked.length > 0) {
+        usedAssignments.push({ unit, cuts: picked });
+        remaining = remaining.filter(c => !pickedIds.has(c.id));
+      }
+    }
+
+    return { usedAssignments, remaining };
+  }
+
+  function run1DOffcutSequentialPass(orderedCuts, offcutUnits, kerf) {
+    const slots = offcutUnits.map(unit => ({ unit, cuts: [], used: 0 }));
+    const remaining = [];
+
+    for (let i = 0; i < orderedCuts.length; i++) {
+      const cut = orderedCuts[i];
+      let bestIdx = -1;
+      let bestRem = Infinity;
+
+      for (let s = 0; s < slots.length; s++) {
+        const slot = slots[s];
+        const needed = slot.cuts.length === 0 ? cut.length : (cut.length + kerf);
+        const rem = slot.unit.length - (slot.used + needed);
+        if (rem >= -0.0001 && rem < bestRem) {
+          bestRem = rem;
+          bestIdx = s;
+        }
+      }
+
+      if (bestIdx !== -1) {
+        const slot = slots[bestIdx];
+        const needed = slot.cuts.length === 0 ? cut.length : (cut.length + kerf);
+        slot.cuts.push(cut);
+        slot.used += needed;
+      } else {
+        remaining.push(cut);
+      }
+    }
+
+    const usedAssignments = slots
+      .filter(s => s.cuts.length > 0)
+      .map(s => ({ unit: s.unit, cuts: s.cuts }));
+
+    return { usedAssignments, remaining };
+  }
+
+  function pack1DWithOffcuts(cuts, offcutUnits, stockLength, kerf, endTrim) {
+    const baseline = pack1DOptimal(cuts, stockLength, kerf, endTrim);
+    if (!offcutUnits || !offcutUnits.length) {
+      return {
+        ...baseline,
+        offcutBars: [],
+        usedOffcutCount: 0,
+        savedNewBars: 0,
+        baselineBarCount: baseline.bars.length
+      };
+    }
+
+    const unitsShortestFirst = [...offcutUnits].sort((a, b) => a.length - b.length);
+    const unitsLongestFirst = [...offcutUnits].sort((a, b) => b.length - a.length);
+    const cutsLongestFirst = [...cuts].sort((a, b) => b.length - a.length);
+    const cutsShortestFirst = [...cuts].sort((a, b) => a.length - b.length);
+
+    const spilloverCuts = [];
+    [...baseline.bars]
+      .sort((a, b) => a.cutsTotal - b.cutsTotal)
+      .forEach(b => b.cuts.forEach(c => spilloverCuts.push(c)));
+    baseline.oversized.forEach(c => spilloverCuts.unshift(c));
+
+    const candidates = [
+      { label: 'Offcuts (Shortest-First)', pass: run1DOffcutSubsetPass(cuts, unitsShortestFirst, kerf) },
+      { label: 'Offcuts (Longest-First)',  pass: run1DOffcutSubsetPass(cuts, unitsLongestFirst, kerf) },
+      { label: 'Offcuts (Best-Fit Long)',  pass: run1DOffcutSequentialPass(cutsLongestFirst, unitsShortestFirst, kerf) },
+      { label: 'Offcuts (Best-Fit Short)', pass: run1DOffcutSequentialPass(cutsShortestFirst, unitsShortestFirst, kerf) },
+      { label: 'Offcuts (Spillover)',      pass: run1DOffcutSequentialPass(spilloverCuts, unitsShortestFirst, kerf) }
+    ];
+
+    let best = null;
+
+    candidates.forEach(cand => {
+      const offcutBars = cand.pass.usedAssignments.map((a, idx) =>
+        build1DOffcutBarObject(a.unit, a.cuts, kerf, idx)
+      );
+      const newRes = cand.pass.remaining.length > 0
+        ? pack1DOptimal(cand.pass.remaining, stockLength, kerf, endTrim)
+        : { bars: [], oversized: [], strategyName: '100% Offcuts', bfdCount: 0, savedVsBfd: 0, maxOffcut: 0 };
+
+      const offcutCutsMm = offcutBars.reduce((s, b) => s + b.cutsTotal, 0);
+      const score = {
+        oversizedCount: newRes.oversized.length,
+        newBarCount: newRes.bars.length,
+        offcutCutsMm,
+        newMaxOffcut: newRes.maxOffcut,
+        offcutCount: offcutBars.length,
+        offcutBars,
+        newRes,
+        label: cand.label
+      };
+
+      const isBetter = !best ||
+        score.oversizedCount < best.oversizedCount ||
+        (score.oversizedCount === best.oversizedCount && score.newBarCount < best.newBarCount) ||
+        (score.oversizedCount === best.oversizedCount && score.newBarCount === best.newBarCount && score.offcutCutsMm > best.offcutCutsMm + 0.5) ||
+        (score.oversizedCount === best.oversizedCount && score.newBarCount === best.newBarCount && Math.abs(score.offcutCutsMm - best.offcutCutsMm) <= 0.5 && score.newMaxOffcut > best.newMaxOffcut + 0.5) ||
+        (score.oversizedCount === best.oversizedCount && score.newBarCount === best.newBarCount && Math.abs(score.offcutCutsMm - best.offcutCutsMm) <= 0.5 && Math.abs(score.newMaxOffcut - best.newMaxOffcut) <= 0.5 && score.offcutCount < best.offcutCount);
+
+      if (isBetter) best = score;
+    });
+
+    if (!best || best.offcutBars.length === 0) {
+      return {
+        ...baseline,
+        offcutBars: [],
+        usedOffcutCount: 0,
+        savedNewBars: 0,
+        baselineBarCount: baseline.bars.length
+      };
+    }
+
+    const savedNewBars = Math.max(0, baseline.bars.length - best.newRes.bars.length);
+    return {
+      bars: best.newRes.bars,
+      offcutBars: best.offcutBars,
+      oversized: best.newRes.oversized,
+      strategyName: best.newRes.bars.length === 0
+        ? '100% Workshop Offcuts'
+        : `${best.label} + ${best.newRes.strategyName}`,
+      bfdCount: best.newRes.bfdCount,
+      savedVsBfd: best.newRes.savedVsBfd,
+      maxOffcut: best.newRes.maxOffcut,
+      usedOffcutCount: best.offcutBars.length,
+      savedNewBars,
+      baselineBarCount: baseline.bars.length
+    };
+  }
+
+  // =========================================================================
+  // 5. 2D SHEET OFFCUT-FIRST PACKING ENGINE
+  // =========================================================================
+  function packPanelsIntoSingleOffcutSheet(orderedPanels, unit, kerf, allowRotate, splitMode) {
+    const placements = [];
+    const freeRects = [{ x: 0, y: 0, w: unit.w, h: unit.h }];
+    const remaining = [];
+
+    for (let i = 0; i < orderedPanels.length; i++) {
+      const panel = orderedPanels[i];
+      const orientations = [{ w: panel.w, h: panel.h, rotated: false }];
+      if (allowRotate && Math.abs(panel.w - panel.h) > 0.1) {
+        orientations.push({ w: panel.h, h: panel.w, rotated: true });
+      }
+
+      let bestChoice = null;
+      for (let fIdx = 0; fIdx < freeRects.length; fIdx++) {
+        const fr = freeRects[fIdx];
+        for (const ori of orientations) {
+          if (ori.w <= fr.w + 0.001 && ori.h <= fr.h + 0.001) {
+            const leftoverW = fr.w - ori.w;
+            const leftoverH = fr.h - ori.h;
+            const primary = Math.min(leftoverW, leftoverH);
+            const secondary = Math.max(leftoverW, leftoverH);
+            if (!bestChoice || primary < bestChoice.primary - 0.1 || (Math.abs(primary - bestChoice.primary) <= 0.1 && secondary < bestChoice.secondary - 0.1)) {
+              bestChoice = { fIdx, ori, primary, secondary };
+            }
+          }
+        }
+      }
+
+      if (!bestChoice) {
+        remaining.push(panel);
+        continue;
+      }
+
+      const fr = freeRects.splice(bestChoice.fIdx, 1)[0];
+      const pw = bestChoice.ori.w;
+      const ph = bestChoice.ori.h;
+
+      placements.push({
+        id: panel.id,
+        name: panel.name,
+        x: fr.x,
+        y: fr.y,
+        w: pw,
+        h: ph,
+        origW: panel.w,
+        origH: panel.h,
+        rotated: bestChoice.ori.rotated
+      });
+
+      const remW = fr.w - pw - kerf;
+      const remH = fr.h - ph - kerf;
+
+      let splitHoriz;
+      if (splitMode === 'horiz') splitHoriz = true;
+      else if (splitMode === 'vert') splitHoriz = false;
+      else splitHoriz = (fr.w * Math.max(0, remH)) >= (Math.max(0, remW) * fr.h);
+
+      if (splitHoriz) {
+        if (remW > 0.5) freeRects.push({ x: fr.x + pw + kerf, y: fr.y, w: remW, h: ph });
+        if (remH > 0.5) freeRects.push({ x: fr.x, y: fr.y + ph + kerf, w: fr.w, h: remH });
+      } else {
+        if (remW > 0.5) freeRects.push({ x: fr.x + pw + kerf, y: fr.y, w: remW, h: fr.h });
+        if (remH > 0.5) freeRects.push({ x: fr.x, y: fr.y + ph + kerf, w: pw, h: remH });
+      }
+
+      mergeFreeRects(freeRects);
+    }
+
+    return { placements, freeRects, remaining };
+  }
+
+  function build2DOffcutSheetObject(unit, placements, freeRects, idx) {
+    const sheetArea = Math.max(1, unit.w * unit.h);
+    const usedArea = placements.reduce((acc, p) => acc + p.w * p.h, 0);
+    let maxOff = null;
+    let maxArea = 0;
+
+    freeRects.forEach(fr => {
+      const area = fr.w * fr.h;
+      if (area > maxArea) {
+        maxArea = area;
+        maxOff = fr;
+      }
+    });
+
+    return {
+      isOffcut: true,
+      unitKey: unit.unitKey,
+      offcutId: unit.offcutId,
+      offcutNote: unit.note,
+      offcutUnitLabel: unit.unitTotal > 1 ? `piece ${unit.unitIndex}/${unit.unitTotal}` : '',
+      index: idx + 1,
+      sheetW: unit.w,
+      sheetH: unit.h,
+      placements: [...placements].sort((a, b) => a.y - b.y || a.x - b.x),
+      freeRects,
+      usedArea,
+      yieldPct: Math.round((usedArea / sheetArea) * 100),
+      largestOffcut: maxOff ? { w: Math.max(maxOff.w, maxOff.h), h: Math.min(maxOff.w, maxOff.h) } : null
+    };
+  }
+
+  function pack2DWithOffcuts(panels, offcutUnits, sheetW, sheetH, kerf, endTrim, allowRotate) {
+    const baseline = pack2DOptimal(panels, sheetW, sheetH, kerf, endTrim, allowRotate);
+    if (!offcutUnits || !offcutUnits.length) {
+      return {
+        ...baseline,
+        offcutSheets: [],
+        usedOffcutCount: 0,
+        savedNewSheets: 0,
+        baselineSheetCount: baseline.sheets.length
+      };
+    }
+
+    const unitsSmallestFirst = [...offcutUnits].sort((a, b) => (a.w * a.h) - (b.w * b.h));
+    const unitsLargestFirst = [...offcutUnits].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+
+    const spilloverPanels = [];
+    const byId = Object.fromEntries(panels.map(p => [p.id, p]));
+    [...baseline.sheets]
+      .sort((a, b) => a.usedArea - b.usedArea)
+      .forEach(s => s.placements.forEach(pl => { if (byId[pl.id]) spilloverPanels.push(byId[pl.id]); }));
+    baseline.oversized.forEach(p => spilloverPanels.unshift(p));
+
+    const panelOrders = [
+      [...panels].sort((a, b) => (b.w * b.h) - (a.w * a.h)),
+      [...panels].sort((a, b) => Math.max(b.w, b.h) - Math.max(a.w, a.h)),
+      spilloverPanels.length === panels.length ? spilloverPanels : [...panels]
+    ];
+
+    const unitOrders = [unitsSmallestFirst, unitsLargestFirst];
+    const splitModes = ['max-offcut', 'horiz', 'vert'];
+
+    let best = null;
+
+    for (const uOrd of unitOrders) {
+      for (const pOrd of panelOrders) {
+        for (const sMode of splitModes) {
+          let remaining = [...pOrd];
+          const offcutSheets = [];
+
+          for (let uIdx = 0; uIdx < uOrd.length && remaining.length > 0; uIdx++) {
+            const unit = uOrd[uIdx];
+            const res = packPanelsIntoSingleOffcutSheet(remaining, unit, kerf, allowRotate, sMode);
+            if (res.placements.length > 0) {
+              offcutSheets.push(build2DOffcutSheetObject(unit, res.placements, res.freeRects, offcutSheets.length));
+              remaining = res.remaining;
+            }
+          }
+
+          const newRes = remaining.length > 0
+            ? pack2DOptimal(remaining, sheetW, sheetH, kerf, endTrim, allowRotate)
+            : { sheets: [], oversized: [], yieldPct: 0, maxOffcutDims: null, strategyName: '100% Offcuts' };
+
+          const offcutUsedArea = offcutSheets.reduce((s, sh) => s + sh.usedArea, 0);
+          const newMaxOffArea = newRes.maxOffcutDims ? (newRes.maxOffcutDims.w * newRes.maxOffcutDims.h) : 0;
+
+          const cand = {
+            oversizedCount: newRes.oversized.length,
+            newSheetCount: newRes.sheets.length,
+            offcutUsedArea,
+            newMaxOffArea,
+            offcutCount: offcutSheets.length,
+            offcutSheets,
+            newRes
+          };
+
+          const isBetter = !best ||
+            cand.oversizedCount < best.oversizedCount ||
+            (cand.oversizedCount === best.oversizedCount && cand.newSheetCount < best.newSheetCount) ||
+            (cand.oversizedCount === best.oversizedCount && cand.newSheetCount === best.newSheetCount && cand.offcutUsedArea > best.offcutUsedArea + 100) ||
+            (cand.oversizedCount === best.oversizedCount && cand.newSheetCount === best.newSheetCount && Math.abs(cand.offcutUsedArea - best.offcutUsedArea) <= 100 && cand.newMaxOffArea > best.newMaxOffArea + 100) ||
+            (cand.oversizedCount === best.oversizedCount && cand.newSheetCount === best.newSheetCount && Math.abs(cand.offcutUsedArea - best.offcutUsedArea) <= 100 && Math.abs(cand.newMaxOffArea - best.newMaxOffArea) <= 100 && cand.offcutCount < best.offcutCount);
+
+          if (isBetter) best = cand;
+        }
+      }
+    }
+
+    if (!best || best.offcutSheets.length === 0) {
+      return {
+        ...baseline,
+        offcutSheets: [],
+        usedOffcutCount: 0,
+        savedNewSheets: 0,
+        baselineSheetCount: baseline.sheets.length
+      };
+    }
+
+    const totalUsedArea = best.offcutSheets.reduce((s, sh) => s + sh.usedArea, 0) +
+      best.newRes.sheets.reduce((s, sh) => s + sh.usedArea, 0);
+    const totalStockArea = best.offcutSheets.reduce((s, sh) => s + (sh.sheetW * sh.sheetH), 0) +
+      best.newRes.sheets.reduce((s, sh) => s + (sh.sheetW * sh.sheetH), 0);
+
+    const savedNewSheets = Math.max(0, baseline.sheets.length - best.newRes.sheets.length);
+    return {
+      sheets: best.newRes.sheets,
+      offcutSheets: best.offcutSheets,
+      oversized: best.newRes.oversized,
+      yieldPct: totalStockArea > 0 ? Math.round((totalUsedArea / totalStockArea) * 100) : 0,
+      maxOffcutDims: best.newRes.maxOffcutDims,
+      strategyName: best.newRes.sheets.length === 0
+        ? '100% Workshop Offcuts'
+        : `Offcuts-First + ${best.newRes.strategyName}`,
+      usedOffcutCount: best.offcutSheets.length,
+      savedNewSheets,
+      baselineSheetCount: baseline.sheets.length
+    };
+  }
+</script>

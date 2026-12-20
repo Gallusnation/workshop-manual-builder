@@ -1,0 +1,412 @@
+<script>
+  // =========================================================================
+  // THREE.JS LEGO-STYLE 3D VIEWER + WALL REFERENCE PLANES
+  // =========================================================================
+  let scene, camera, renderer, rootGroup;
+  let threeInitialized = false;
+  let camTarget = typeof THREE !== 'undefined' ? new THREE.Vector3(0, 0, 0) : null;
+  let camTheta = Math.PI * 0.22;
+  let camPhi = Math.PI * 0.34;
+  let camRadius = 3000;
+  let baseFrustum = 2000;
+  let projectCenter = typeof THREE !== 'undefined' ? new THREE.Vector3(0, 0, 0) : null;
+
+  function initThree() {
+    if (typeof THREE === 'undefined') {
+      throw new Error('Three.js failed to load (check internet connection).');
+    }
+    if (!camTarget) camTarget = new THREE.Vector3(0, 0, 0);
+    if (!projectCenter) projectCenter = new THREE.Vector3(0, 0, 0);
+
+    const container = document.getElementById('canvasContainer');
+    scene = new THREE.Scene();
+
+    const w = container.clientWidth || 600;
+    const h = container.clientHeight || 400;
+    camera = new THREE.OrthographicCamera(-w / 2, w / 2, h / 2, -h / 2, -10000, 20000);
+
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(w, h);
+    container.innerHTML = '';
+    container.appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.72));
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.58);
+    dir1.position.set(1500, 2800, 1800);
+    scene.add(dir1);
+    const dir2 = new THREE.DirectionalLight(0xcbd5e1, 0.25);
+    dir2.position.set(-1500, 800, -1400);
+    scene.add(dir2);
+
+    rootGroup = new THREE.Group();
+    scene.add(rootGroup);
+
+    attachOrbitControls(renderer.domElement);
+    window.addEventListener('resize', resizeThree);
+    threeInitialized = true;
+  }
+
+  function disposeObject3D(obj) {
+    obj.traverse(child => {
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) {
+        if (Array.isArray(child.material)) {
+          child.material.forEach(m => m.dispose());
+        } else {
+          child.material.dispose();
+        }
+      }
+    });
+  }
+
+  function buildWallReferenceGroup(bp, minC, maxC) {
+    const room = bp.room || {};
+    const hasLeftAnchor = bp.parts.some(p => getPartAnchors(p).includes('left_wall'));
+    const hasRightAnchor = bp.parts.some(p => getPartAnchors(p).includes('right_wall'));
+
+    const showBack = room.backWall !== false;
+    const showLeft = Boolean(room.leftWall || hasLeftAnchor);
+    const showRight = Boolean(room.rightWall || hasRightAnchor);
+
+    const padX = 280;
+    const rightBound = Number(room.width) ||
+      (bp.project && bp.project.targetDimensions && Number(bp.project.targetDimensions.x)) ||
+      maxC[0];
+    const wallMinX = showLeft ? 0 : (minC[0] - padX);
+    const wallMaxX = showRight ? rightBound : (maxC[0] + padX);
+    const wallW = Math.max(wallMaxX - wallMinX, 800);
+    const wallCenterX = (wallMinX + wallMaxX) / 2;
+
+    const minWallH = Math.max(maxC[1] + 350, 1200);
+    const wallH = (typeof room.wallHeight === 'number' && room.wallHeight > 200)
+      ? Math.max(room.wallHeight, minWallH)
+      : minWallH;
+    const wallDepth = Math.max(maxC[2] + 300, 800);
+
+    const studSpacing = Math.max(100, Number(room.studSpacing) || 400);
+    const studOffset = Number(room.studOffset) || 0;
+
+    const group = new THREE.Group();
+    const wallMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.11,
+      side: THREE.DoubleSide,
+      depthWrite: false
+    });
+
+    const borderMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.35
+    });
+
+    const floorLineMat = new THREE.LineBasicMaterial({
+      color: 0x7dd3fc,
+      transparent: true,
+      opacity: 0.72
+    });
+
+    const studMat = new THREE.LineBasicMaterial({
+      color: 0x94a3b8,
+      transparent: true,
+      opacity: 0.32
+    });
+
+    if (showBack) {
+      const backGeo = new THREE.PlaneGeometry(wallW, wallH);
+      const backMesh = new THREE.Mesh(backGeo, wallMat);
+      backMesh.position.set(wallCenterX, wallH / 2, -1.5);
+      group.add(backMesh);
+
+      const backEdges = new THREE.LineSegments(new THREE.EdgesGeometry(backGeo), borderMat);
+      backEdges.position.copy(backMesh.position);
+      group.add(backEdges);
+
+      const basePts = [
+        new THREE.Vector3(wallMinX, 1, -0.8),
+        new THREE.Vector3(wallMaxX, 1, -0.8)
+      ];
+      group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(basePts), floorLineMat));
+
+      const studPts = [];
+      const firstK = Math.ceil((wallMinX - studOffset) / studSpacing);
+      const lastK = Math.floor((wallMaxX - studOffset) / studSpacing);
+      for (let k = firstK; k <= lastK; k++) {
+        const sx = studOffset + k * studSpacing;
+        if (sx <= wallMinX + 5 || sx >= wallMaxX - 5) continue;
+        studPts.push(new THREE.Vector3(sx, 0, -0.8));
+        studPts.push(new THREE.Vector3(sx, wallH, -0.8));
+      }
+      if (studPts.length > 0) {
+        group.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(studPts), studMat));
+      }
+    }
+
+    if (showLeft) {
+      const leftGeo = new THREE.PlaneGeometry(wallDepth, wallH);
+      const leftMesh = new THREE.Mesh(leftGeo, wallMat);
+      leftMesh.rotation.y = Math.PI / 2;
+      leftMesh.position.set(-1.5, wallH / 2, wallDepth / 2 - 1.5);
+      group.add(leftMesh);
+
+      const leftEdges = new THREE.LineSegments(new THREE.EdgesGeometry(leftGeo), borderMat);
+      leftEdges.rotation.copy(leftMesh.rotation);
+      leftEdges.position.copy(leftMesh.position);
+      group.add(leftEdges);
+    }
+
+    if (showRight) {
+      const rightGeo = new THREE.PlaneGeometry(wallDepth, wallH);
+      const rightMesh = new THREE.Mesh(rightGeo, wallMat);
+      rightMesh.rotation.y = Math.PI / 2;
+      rightMesh.position.set(wallMaxX + 1.5, wallH / 2, wallDepth / 2 - 1.5);
+      group.add(rightMesh);
+
+      const rightEdges = new THREE.LineSegments(new THREE.EdgesGeometry(rightGeo), borderMat);
+      rightEdges.rotation.copy(rightMesh.rotation);
+      rightEdges.position.copy(rightMesh.position);
+      group.add(rightEdges);
+    }
+
+    return group;
+  }
+
+  function addElevationDropLines(part, explodeY) {
+    const yBottom = part.pos[1] + explodeY;
+    if (yBottom <= 10) return null;
+
+    const dropMat = new THREE.LineDashedMaterial({
+      color: 0x38bdf8,
+      dashSize: 24,
+      gapSize: 16,
+      transparent: true,
+      opacity: 0.7
+    });
+
+    const zLine = Math.max(0, part.pos[2]) + 1;
+    const leftPts = [
+      new THREE.Vector3(part.pos[0], 0, zLine),
+      new THREE.Vector3(part.pos[0], yBottom, zLine)
+    ];
+    const rightPts = [
+      new THREE.Vector3(part.pos[0] + part.size[0], 0, zLine),
+      new THREE.Vector3(part.pos[0] + part.size[0], yBottom, zLine)
+    ];
+
+    const grp = new THREE.Group();
+    const l1 = new THREE.Line(new THREE.BufferGeometry().setFromPoints(leftPts), dropMat);
+    l1.computeLineDistances();
+    const l2 = new THREE.Line(new THREE.BufferGeometry().setFromPoints(rightPts), dropMat);
+    l2.computeLineDistances();
+    grp.add(l1);
+    grp.add(l2);
+    return grp;
+  }
+
+  function resizeThree() {
+    if (!threeInitialized) return;
+    const container = document.getElementById('canvasContainer');
+    const w = container.clientWidth;
+    const h = container.clientHeight;
+    if (!w || !h) return;
+
+    const aspect = w / h;
+    const halfH = (aspect < 1 ? (baseFrustum / aspect) : baseFrustum) / 2;
+    const halfW = halfH * aspect;
+
+    camera.left = -halfW;
+    camera.right = halfW;
+    camera.top = halfH;
+    camera.bottom = -halfH;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h);
+    renderFrame();
+  }
+
+  function updateCamera() {
+    camera.position.set(
+      camTarget.x + camRadius * Math.sin(camPhi) * Math.sin(camTheta),
+      camTarget.y + camRadius * Math.cos(camPhi),
+      camTarget.z + camRadius * Math.sin(camPhi) * Math.cos(camTheta)
+    );
+    camera.lookAt(camTarget);
+    renderFrame();
+  }
+
+  function renderFrame() {
+    if (renderer && scene && camera) renderer.render(scene, camera);
+  }
+
+  function renderStep3D(bp, stepIdx) {
+    if (!threeInitialized) initThree();
+
+    while (rootGroup.children.length > 0) {
+      const obj = rootGroup.children.pop();
+      disposeObject3D(obj);
+    }
+
+    document.getElementById('legendPreExisting').classList.toggle('hidden', !bp.parts.some(isPreExisting));
+
+    const minC = [Infinity, Infinity, Infinity];
+    const maxC = [-Infinity, -Infinity, -Infinity];
+    bp.parts.forEach(p => {
+      for (let k = 0; k < 3; k++) {
+        minC[k] = Math.min(minC[k], p.pos[k]);
+        maxC[k] = Math.max(maxC[k], p.pos[k] + p.size[k]);
+      }
+    });
+
+    const maxSpan = Math.max(maxC[0] - minC[0], maxC[1] - minC[1], maxC[2] - minC[2], 500);
+    projectCenter.set((minC[0] + maxC[0]) / 2, (minC[1] + maxC[1]) / 2, (minC[2] + maxC[2]) / 2);
+    camTarget.copy(projectCenter);
+    baseFrustum = maxSpan * 1.48;
+    camRadius = maxSpan * 2.5;
+
+    const gridSize = Math.ceil(maxSpan / 200) * 300;
+    const grid = new THREE.GridHelper(gridSize, 14, 0x475569, 0x1e293b);
+    grid.position.set(projectCenter.x, 0, projectCenter.z);
+    rootGroup.add(grid);
+
+    if (wallVisible) {
+      rootGroup.add(buildWallReferenceGroup(bp, minC, maxC));
+    }
+
+    const prevIds = new Set();
+    for (let i = 0; i < stepIdx; i++) {
+      (bp.steps[i].addParts || []).forEach(id => prevIds.add(id));
+    }
+    const newIds = new Set(bp.steps[stepIdx].addParts || []);
+
+    bp.parts.forEach(p => {
+      const isNew = newIds.has(p.id);
+      const isPrev = prevIds.has(p.id);
+      if (!isNew && !isPrev) return;
+
+      const isPre = isPreExisting(p);
+      const geo = new THREE.BoxGeometry(p.size[0], p.size[1], p.size[2]);
+      const fillColor = (isNew && !isPre) ? 0xf59e0b : (p.color ? new THREE.Color(p.color) : (isPre ? 0x64748b : 0xb08968));
+      const mat = new THREE.MeshLambertMaterial({
+        color: fillColor,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      const explodeY = (isNew && !isPre && explodeActive) ? Math.max(60, maxSpan * 0.06) : 0;
+      mesh.position.set(
+        p.pos[0] + p.size[0] / 2,
+        p.pos[1] + p.size[1] / 2 + explodeY,
+        p.pos[2] + p.size[2] / 2
+      );
+
+      const edges = new THREE.EdgesGeometry(geo);
+      const lineColor = isPre ? 0x475569 : (isNew ? 0x0f172a : 0x292524);
+      const lineMat = new THREE.LineBasicMaterial({ color: lineColor });
+      mesh.add(new THREE.LineSegments(edges, lineMat));
+      rootGroup.add(mesh);
+
+      const isWallAnchored = getPartAnchors(p).some(a => a !== 'floor');
+      if (wallVisible && isNew && !isPre && (isWallAnchored || p.pos[2] <= EPS_FIT) && p.pos[1] > EPS_FIT) {
+        const guides = addElevationDropLines(p, explodeY);
+        if (guides) rootGroup.add(guides);
+      }
+    });
+
+    resizeThree();
+    updateCamera();
+  }
+
+  function setCameraPreset(preset) {
+    if (!threeInitialized) return;
+    if (preset === 'iso') { camTheta = Math.PI * 0.22; camPhi = Math.PI * 0.34; }
+    if (preset === 'front') { camTheta = 0; camPhi = Math.PI * 0.48; }
+    if (preset === 'side') { camTheta = Math.PI * 0.5; camPhi = Math.PI * 0.48; }
+    if (preset === 'top') { camTheta = 0; camPhi = 0.06; }
+    camera.zoom = 1;
+    camera.updateProjectionMatrix();
+    updateCamera();
+  }
+
+  function toggleExplode() {
+    explodeActive = !explodeActive;
+    document.getElementById('btnExplode').textContent = `Explode: ${explodeActive ? 'On' : 'Off'}`;
+    if (currentBlueprint && currentPageIndex >= 2) {
+      renderStep3D(currentBlueprint, currentPageIndex - 2);
+    }
+  }
+
+  function toggleWall() {
+    wallVisible = !wallVisible;
+    syncWallButtonUI();
+    if (currentBlueprint && currentPageIndex >= 2) {
+      renderStep3D(currentBlueprint, currentPageIndex - 2);
+    }
+  }
+
+  function attachOrbitControls(domEl) {
+    let dragging = false;
+    let lastX = 0, lastY = 0;
+    let lastPinchDist = null;
+
+    domEl.addEventListener('pointerdown', e => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      domEl.setPointerCapture(e.pointerId);
+    });
+
+    domEl.addEventListener('pointermove', e => {
+      if (!dragging || lastPinchDist !== null) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+
+      camTheta -= dx * 0.008;
+      camPhi = Math.max(0.06, Math.min(Math.PI - 0.08, camPhi - dy * 0.008));
+      updateCamera();
+    });
+
+    domEl.addEventListener('pointerup', () => { dragging = false; });
+    domEl.addEventListener('pointercancel', () => { dragging = false; });
+
+    domEl.addEventListener('wheel', e => {
+      e.preventDefault();
+      const factor = e.deltaY > 0 ? 0.9 : 1.1;
+      camera.zoom = Math.max(0.45, Math.min(4.5, camera.zoom * factor));
+      camera.updateProjectionMatrix();
+      renderFrame();
+    }, { passive: false });
+
+    domEl.addEventListener('touchstart', e => {
+      if (e.touches.length === 2) {
+        lastPinchDist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+      }
+    }, { passive: true });
+
+    domEl.addEventListener('touchmove', e => {
+      if (e.touches.length === 2 && lastPinchDist !== null) {
+        const dist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        const ratio = dist / lastPinchDist;
+        lastPinchDist = dist;
+        camera.zoom = Math.max(0.45, Math.min(4.5, camera.zoom * ratio));
+        camera.updateProjectionMatrix();
+        renderFrame();
+      }
+    }, { passive: true });
+
+    domEl.addEventListener('touchend', e => {
+      if (e.touches.length < 2) lastPinchDist = null;
+    });
+  }
+</script>

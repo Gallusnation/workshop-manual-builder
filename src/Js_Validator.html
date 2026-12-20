@@ -1,0 +1,411 @@
+<script>
+  // =========================================================================
+  // VALIDATION ENGINE (SPANS, OVERHANGS, COLLISIONS & WALL ANCHORS)
+  // =========================================================================
+  function validateBlueprint(bp) {
+    const errors = [];
+
+    if (!bp || typeof bp !== 'object') {
+      return [{ code: 'SCHEMA', part: 'Root', message: 'Input must be a valid JSON object.' }];
+    }
+    if (!bp.project || !bp.project.title) {
+      errors.push({ code: 'SCHEMA', part: 'project', message: 'Missing project.title.' });
+    }
+    if (!Array.isArray(bp.parts) || bp.parts.length === 0) {
+      errors.push({ code: 'SCHEMA', part: 'parts', message: 'Blueprint must include a non-empty parts array.' });
+      return errors;
+    }
+    if (!Array.isArray(bp.steps) || bp.steps.length === 0) {
+      errors.push({ code: 'SCHEMA', part: 'steps', message: 'Blueprint must include a non-empty steps array.' });
+    }
+
+    const partMap = {};
+    const boxes = [];
+
+    bp.parts.forEach((p, idx) => {
+      const label = p.id ? `${p.id} (${p.name || 'Unnamed'})` : `Part #${idx + 1}`;
+
+      if (!p.id) {
+        errors.push({ code: 'SCHEMA', part: label, message: 'Part is missing a unique "id".' });
+        return;
+      }
+      if (partMap[p.id]) {
+        errors.push({ code: 'DUPLICATE_ID', part: label, message: `Duplicate part ID "${p.id}".` });
+        return;
+      }
+      if (p.preExisting !== undefined && typeof p.preExisting !== 'boolean') {
+        errors.push({ code: 'SCHEMA', part: label, message: '"preExisting" must be a boolean (true or false) if provided.' });
+      }
+      if (p.type !== undefined && p.type !== 'sheet' && p.type !== 'linear') {
+        errors.push({ code: 'SCHEMA', part: label, message: '"type" must be "sheet" or "linear" if provided.' });
+      }
+      if (!Array.isArray(p.size) || p.size.length !== 3 || p.size.some(v => typeof v !== 'number' || v <= 0)) {
+        errors.push({ code: 'DIMENSION', part: label, message: 'Invalid "size" array. Must be 3 positive numbers [x, y, z] in mm.' });
+        return;
+      }
+      if (!Array.isArray(p.pos) || p.pos.length !== 3 || p.pos.some(v => typeof v !== 'number')) {
+        errors.push({ code: 'POSITION', part: label, message: 'Invalid "pos" array. Must be 3 numbers [x, y, z] in mm.' });
+        return;
+      }
+      if (p.pos[1] < -EPS_FIT) {
+        errors.push({ code: 'BELOW_FLOOR', part: label, message: `Part extends below floor level (Y = ${p.pos[1]}mm).` });
+      }
+
+      const box = {
+        part: p,
+        label,
+        min: [p.pos[0], p.pos[1], p.pos[2]],
+        max: [p.pos[0] + p.size[0], p.pos[1] + p.size[1], p.pos[2] + p.size[2]]
+      };
+      partMap[p.id] = box;
+      boxes.push(box);
+    });
+
+    const hasBackWall = Boolean(
+      (bp.room && bp.room.backWall !== false) ||
+      boxes.some(b => getPartAnchors(b.part).includes('back_wall'))
+    );
+    if (hasBackWall) {
+      boxes.forEach(b => {
+        if (b.min[2] < -EPS_FIT) {
+          errors.push({
+            code: 'BEHIND_WALL',
+            part: b.label,
+            message: `Part extends behind the back wall plane (Z = ${b.min[2]}mm).`,
+            math: `Starts at Z=${b.min[2]}mm | Back wall sits at Z=0mm`
+          });
+        }
+      });
+    }
+
+    // Check 1a: fitsBetween span constraints
+    boxes.forEach(box => {
+      const fb = box.part.fitsBetween;
+      if (!fb) return;
+
+      const axisIdx = { x: 0, y: 1, z: 2 }[String(fb.axis || '').toLowerCase()];
+      const fromBox = partMap[fb.from];
+      const toBox = partMap[fb.to];
+
+      if (axisIdx === undefined || !fromBox || !toBox) {
+        errors.push({
+          code: 'INVALID_CONSTRAINT',
+          part: box.label,
+          message: `Invalid fitsBetween constraint: axis="${fb.axis}", from="${fb.from}", to="${fb.to}".`
+        });
+        return;
+      }
+
+      const low = fromBox.max[axisIdx] <= toBox.min[axisIdx] + EPS_FIT ? fromBox : toBox;
+      const high = low === fromBox ? toBox : fromBox;
+
+      const expectedStart = low.max[axisIdx];
+      const expectedEnd = high.min[axisIdx];
+      const expectedLen = expectedEnd - expectedStart;
+      const actualLen = box.part.size[axisIdx];
+      const delta = actualLen - expectedLen;
+
+      if (Math.abs(delta) > EPS_FIT) {
+        const dir = delta > 0 ? `${formatMm(delta)}mm too long` : `${formatMm(Math.abs(delta))}mm too short`;
+        errors.push({
+          code: 'SPAN_MISMATCH',
+          part: box.label,
+          message: `${AXES[axisIdx]}-axis length is wrong for the gap between "${low.part.id}" and "${high.part.id}" (${dir}).`,
+          math: `Specified: ${formatMm(actualLen)}mm | Expected clear gap: ${formatMm(expectedLen)}mm | Delta: ${delta > 0 ? '+' : ''}${formatMm(delta)}mm`
+        });
+      }
+
+      const posDelta = box.min[axisIdx] - expectedStart;
+      if (Math.abs(posDelta) > EPS_FIT) {
+        errors.push({
+          code: 'ALIGNMENT',
+          part: box.label,
+          message: `${AXES[axisIdx]}-position does not sit flush against "${low.part.id}".`,
+          math: `Starts at ${AXES[axisIdx]}=${formatMm(box.min[axisIdx])}mm | Expected ${AXES[axisIdx]}=${formatMm(expectedStart)}mm`
+        });
+      }
+    });
+
+    // Check 1b: Explicit worktop/surface overhang constraints
+    boxes.forEach(box => {
+      const oh = box.part.overhang;
+      if (!oh || typeof oh !== 'object') return;
+
+      let refBoxes = [];
+      if (Array.isArray(oh.relativeTo) && oh.relativeTo.length > 0) {
+        oh.relativeTo.forEach(id => {
+          if (!partMap[id]) {
+            errors.push({
+              code: 'INVALID_CONSTRAINT',
+              part: box.label,
+              message: `overhang.relativeTo references unknown part ID "${id}".`
+            });
+          } else {
+            refBoxes.push(partMap[id]);
+          }
+        });
+      } else {
+        refBoxes = boxes.filter(other =>
+          other.part.id !== box.part.id &&
+          Math.abs(other.max[1] - box.min[1]) <= EPS_FIT &&
+          Math.min(box.max[0], other.max[0]) - Math.max(box.min[0], other.min[0]) > EPS_OVERLAP &&
+          Math.min(box.max[2], other.max[2]) - Math.max(box.min[2], other.min[2]) > EPS_OVERLAP
+        );
+      }
+
+      if (refBoxes.length === 0) {
+        errors.push({
+          code: 'INVALID_CONSTRAINT',
+          part: box.label,
+          message: `Could not resolve reference frame for overhang validation (set overhang.relativeTo to your leg/frame part IDs).`
+        });
+        return;
+      }
+
+      const rMinX = Math.min(...refBoxes.map(r => r.min[0]));
+      const rMaxX = Math.max(...refBoxes.map(r => r.max[0]));
+      const rMinZ = Math.min(...refBoxes.map(r => r.min[2]));
+      const rMaxZ = Math.max(...refBoxes.map(r => r.max[2]));
+
+      const sides = [
+        { key: 'left',  label: 'Left',  actual: rMinX - box.min[0] },
+        { key: 'right', label: 'Right', actual: box.max[0] - rMaxX },
+        { key: 'back',  label: 'Back',  actual: rMinZ - box.min[2] },
+        { key: 'front', label: 'Front', actual: box.max[2] - rMaxZ }
+      ];
+
+      sides.forEach(s => {
+        const spec = oh[s.key];
+        if (spec === undefined || spec === null) return;
+
+        if (typeof spec === 'number') {
+          const delta = s.actual - spec;
+          if (Math.abs(delta) > EPS_FIT) {
+            const dir = delta > 0
+              ? `${formatMm(delta)}mm wider than spec`
+              : `${formatMm(Math.abs(delta))}mm shorter than spec`;
+            errors.push({
+              code: 'OVERHANG_MISMATCH',
+              part: box.label,
+              message: `${s.label} overhang does not match design spec (${dir}).`,
+              math: `Actual ${s.label.toLowerCase()} overhang: ${formatMm(s.actual)}mm | Expected: ${formatMm(spec)}mm | Delta: ${delta > 0 ? '+' : ''}${formatMm(delta)}mm`
+            });
+          }
+        } else if (typeof spec === 'object') {
+          if (typeof spec.min === 'number' && s.actual < spec.min - EPS_FIT) {
+            errors.push({
+              code: 'OVERHANG_TOO_SMALL',
+              part: box.label,
+              message: `${s.label} overhang is below minimum clearance required.`,
+              math: `Actual ${s.label.toLowerCase()} overhang: ${formatMm(s.actual)}mm | Minimum required: ${formatMm(spec.min)}mm`
+            });
+          }
+          if (typeof spec.max === 'number' && s.actual > spec.max + EPS_FIT) {
+            errors.push({
+              code: 'OVERHANG_TOO_LARGE',
+              part: box.label,
+              message: `${s.label} overhang exceeds maximum allowed.`,
+              math: `Actual ${s.label.toLowerCase()} overhang: ${formatMm(s.actual)}mm | Maximum allowed: ${formatMm(spec.max)}mm`
+            });
+          }
+        }
+      });
+    });
+
+    // Check 2: 3D Pairwise Collision Detection
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+
+        const allowed =
+          (Array.isArray(a.part.allowOverlapWith) && a.part.allowOverlapWith.includes(b.part.id)) ||
+          (Array.isArray(b.part.allowOverlapWith) && b.part.allowOverlapWith.includes(a.part.id));
+        if (allowed) continue;
+
+        const ox = Math.min(a.max[0], b.max[0]) - Math.max(a.min[0], b.min[0]);
+        const oy = Math.min(a.max[1], b.max[1]) - Math.max(a.min[1], b.min[1]);
+        const oz = Math.min(a.max[2], b.max[2]) - Math.max(a.min[2], b.min[2]);
+
+        if (ox > EPS_OVERLAP && oy > EPS_OVERLAP && oz > EPS_OVERLAP) {
+          errors.push({
+            code: 'COLLISION',
+            part: `${a.label} & ${b.label}`,
+            message: `Parts physically overlap in 3D space (one piece is oversized or mispositioned).`,
+            math: `Overlap volume: X=${formatMm(ox)}mm, Y=${formatMm(oy)}mm, Z=${formatMm(oz)}mm`
+          });
+        }
+      }
+    }
+
+    // Check 3: Grounded + Wall-Anchored Support Graph
+    const adj = {};
+    boxes.forEach(b => { adj[b.part.id] = []; });
+
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        if (boxesTouch(boxes[i], boxes[j])) {
+          adj[boxes[i].part.id].push(boxes[j].part.id);
+          adj[boxes[j].part.id].push(boxes[i].part.id);
+        }
+      }
+    }
+
+    let rightWallX = null;
+    if (bp.room && typeof bp.room.width === 'number' && bp.room.width > 0) {
+      rightWallX = bp.room.width;
+    } else if (bp.project && bp.project.targetDimensions && typeof bp.project.targetDimensions.x === 'number') {
+      rightWallX = bp.project.targetDimensions.x;
+    } else if (boxes.length > 0) {
+      rightWallX = Math.max(...boxes.map(b => b.max[0]));
+    }
+
+    const supported = new Set();
+    const queue = [];
+
+    boxes.forEach(b => {
+      let isRoot = Math.abs(b.min[1]) <= EPS_FIT;
+      const anchors = getPartAnchors(b.part);
+
+      anchors.forEach(anchor => {
+        if (!VALID_ANCHORS.has(anchor)) {
+          errors.push({
+            code: 'INVALID_ANCHOR',
+            part: b.label,
+            message: `Unknown anchoredTo value "${anchor}". Use "back_wall", "left_wall", "right_wall", or "floor".`
+          });
+          return;
+        }
+
+        if (anchor === 'back_wall') {
+          if (Math.abs(b.min[2]) > EPS_FIT) {
+            errors.push({
+              code: 'WALL_ANCHOR_MISMATCH',
+              part: b.label,
+              message: `Marked anchoredTo "back_wall" but does not sit flush against the back wall (Z=0).`,
+              math: `Starts at Z=${formatMm(b.min[2])}mm | Expected Z=0mm`
+            });
+          }
+          isRoot = true;
+        } else if (anchor === 'left_wall') {
+          if (Math.abs(b.min[0]) > EPS_FIT) {
+            errors.push({
+              code: 'WALL_ANCHOR_MISMATCH',
+              part: b.label,
+              message: `Marked anchoredTo "left_wall" but does not sit flush against the left wall (X=0).`,
+              math: `Starts at X=${formatMm(b.min[0])}mm | Expected X=0mm`
+            });
+          }
+          isRoot = true;
+        } else if (anchor === 'right_wall') {
+          if (rightWallX === null || Math.abs(b.max[0] - rightWallX) > EPS_FIT) {
+            errors.push({
+              code: 'WALL_ANCHOR_MISMATCH',
+              part: b.label,
+              message: `Marked anchoredTo "right_wall" but does not sit flush against the right wall.`,
+              math: `Ends at X=${formatMm(b.max[0])}mm | Expected X=${formatMm(rightWallX)}mm`
+            });
+          }
+          isRoot = true;
+        } else if (anchor === 'floor') {
+          if (Math.abs(b.min[1]) > EPS_FIT) {
+            errors.push({
+              code: 'FLOOR_ANCHOR_MISMATCH',
+              part: b.label,
+              message: `Marked anchoredTo "floor" but does not rest on the floor (Y=0).`,
+              math: `Starts at Y=${formatMm(b.min[1])}mm | Expected Y=0mm`
+            });
+          }
+          isRoot = true;
+        }
+      });
+
+      if (isRoot && !supported.has(b.part.id)) {
+        supported.add(b.part.id);
+        queue.push(b.part.id);
+      }
+    });
+
+    while (queue.length > 0) {
+      const curr = queue.shift();
+      for (const nxt of adj[curr]) {
+        if (!supported.has(nxt)) {
+          supported.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+
+    boxes.forEach(b => {
+      if (!supported.has(b.part.id)) {
+        errors.push({
+          code: 'FLOATING_PART',
+          part: b.label,
+          message: `Part is not connected to the floor (Y=0) or any wall-anchored component (gap > ${EPS_FIT}mm). For wall-hung builds, add "anchoredTo": "back_wall" on parts screwed into the wall.`,
+          math: `Pos: [${b.part.pos.join(', ')}] | Size: [${b.part.size.join(', ')}]`
+        });
+      }
+    });
+
+    // Check 4: Overall Target Dimensions
+    if (bp.project && bp.project.targetDimensions && boxes.length > 0) {
+      const td = bp.project.targetDimensions;
+      const minC = [Infinity, Infinity, Infinity];
+      const maxC = [-Infinity, -Infinity, -Infinity];
+      boxes.forEach(b => {
+        for (let k = 0; k < 3; k++) {
+          minC[k] = Math.min(minC[k], b.min[k]);
+          maxC[k] = Math.max(maxC[k], b.max[k]);
+        }
+      });
+      const actual = [maxC[0] - minC[0], maxC[1] - minC[1], maxC[2] - minC[2]];
+      const target = [td.x, td.y, td.z];
+
+      for (let k = 0; k < 3; k++) {
+        if (typeof target[k] === 'number' && Math.abs(actual[k] - target[k]) > EPS_FIT) {
+          errors.push({
+            code: 'OVERALL_SIZE',
+            part: 'Overall Assembly',
+            message: `Total ${AXES[k]} dimension does not match project target.`,
+            math: `Assembled ${AXES[k]}: ${formatMm(actual[k])}mm | Target ${AXES[k]}: ${formatMm(target[k])}mm`
+          });
+        }
+      }
+    }
+
+    // Check 5: Step Coverage
+    if (Array.isArray(bp.steps)) {
+      const seen = new Set();
+      bp.steps.forEach((s, idx) => {
+        const ids = Array.isArray(s.addParts) ? s.addParts : [];
+        ids.forEach(id => {
+          if (!partMap[id]) {
+            errors.push({ code: 'MISSING_PART', part: `Step ${idx + 1}`, message: `References unknown part ID "${id}".` });
+          } else if (seen.has(id)) {
+            errors.push({ code: 'DUPLICATE_STEP_PART', part: `Step ${idx + 1}`, message: `Part "${id}" is added in more than one step.` });
+          } else {
+            seen.add(id);
+          }
+        });
+      });
+
+      boxes.forEach(b => {
+        if (!seen.has(b.part.id)) {
+          errors.push({ code: 'UNASSIGNED_PART', part: b.label, message: `Part is in the cutting list but never placed in any build step.` });
+        }
+      });
+    }
+
+    return errors;
+  }
+
+  function boxesTouch(a, b) {
+    let positiveOverlaps = 0;
+    for (let k = 0; k < 3; k++) {
+      const ov = Math.min(a.max[k], b.max[k]) - Math.max(a.min[k], b.min[k]);
+      if (ov < -EPS_FIT) return false;
+      if (ov > EPS_OVERLAP) positiveOverlaps++;
+    }
+    return positiveOverlaps >= 2;
+  }
+</script>

@@ -1,0 +1,1181 @@
+<script>
+  // =========================================================================
+  // 1. SHARED STATE & CONSTANTS
+  // =========================================================================
+  const EPS_OVERLAP = 0.5;
+  const EPS_FIT = 1.0;
+  const AXES = ['X', 'Y', 'Z'];
+  const VALID_ANCHORS = new Set(['back_wall', 'left_wall', 'right_wall', 'floor']);
+  const ANCHOR_LABELS = {
+    back_wall: 'Back wall',
+    left_wall: 'Left wall',
+    right_wall: 'Right wall',
+    floor: 'Floor'
+  };
+  const HAS_GAS = (typeof google !== 'undefined' && google.script && google.script.run);
+  const IS_MOBILE_UA = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+
+  const UK_STOCK_PRESETS = [
+    { value: 1800, label: '1.8m (1800mm)' },
+    { value: 2400, label: '2.4m (2400mm — UK Std)' },
+    { value: 2440, label: '2.44m (2440mm — 8ft)' },
+    { value: 3000, label: '3.0m (3000mm)' },
+    { value: 3600, label: '3.6m (3600mm)' },
+    { value: 4200, label: '4.2m (4200mm)' },
+    { value: 4800, label: '4.8m (4800mm)' }
+  ];
+
+  const UK_SHEET_PRESETS = [
+    { key: '2440x1220', w: 2440, h: 1220, label: "2440 × 1220mm (8' × 4' UK Std)" },
+    { key: '1220x610',  w: 1220, h: 610,  label: "1220 × 610mm (4' × 2' Handy)" },
+    { key: '1220x1220', w: 1220, h: 1220, label: "1220 × 1220mm (4' × 4' Half)" },
+    { key: '2440x610',  w: 2440, h: 610,  label: "2440 × 610mm (8' × 2' Strip)" },
+    { key: '1525x1525', w: 1525, h: 1525, label: "1525 × 1525mm (5' × 5' Baltic Birch)" }
+  ];
+
+  const SEG_PALETTE = ['#f59e0b', '#fbbf24', '#eab308', '#d97706', '#fcd34d', '#ca8a04'];
+  const SHEET_PALETTE = ['#38bdf8', '#fbbf24', '#34d399', '#f59e0b', '#60a5fa', '#a3e635', '#f472b6', '#c084fc'];
+  const INITIAL_PROJECT_ID = document.body.dataset.initialProject || '';
+
+  let savedProjects = [];
+  let currentProjectId = null;
+  let currentProjectUpdatedAt = null;
+  let hasUnsavedChanges = false;
+  let currentBlueprint = null;
+  let currentErrors = [];
+  let currentPageIndex = 0;
+  let explodeActive = false;
+  let wallVisible = false;
+  let hidePreExisting = true;
+  let loadingTimer = null;
+
+  // Cut progress tracking
+  let cutPartIds = new Set();
+  let cutProgressDirty = false;
+
+  // Optimizer state (1D Linear & 2D Sheet)
+  let optKerfMm = 3;
+  let optEndTrimMm = 0;
+  let optGroupStockConfig = {};
+  let optSheetConfig = {};
+  let optTypeOverrides = {};
+  let lastLinearPlan = [];
+  let lastSheetPlan = [];
+
+  window.addEventListener('DOMContentLoaded', () => {
+    if (!HAS_GAS) {
+      const sel = document.getElementById('projectSelect');
+      sel.innerHTML = '<option value="">Cloud Sync (deploy in Apps Script)</option>';
+      sel.disabled = true;
+      return;
+    }
+
+    refreshProjectList(false, () => {
+      if (INITIAL_PROJECT_ID) {
+        loadProjectFromCloud(INITIAL_PROJECT_ID);
+      }
+    });
+  });
+
+  function isPreExisting(part) {
+    return Boolean(part && part.preExisting === true);
+  }
+
+  function getMaterialKey(part) {
+    return String((part && part.material) || 'Unspecified Timber').trim();
+  }
+
+  // Matches nominal cross-section (e.g. "38x89mm CLS", "18x44mm PSE", "12x15mm Timber Stop")
+  // against part.size so short blocks (like 51mm CLS) keep their true cut length instead of flipping profile.
+  function extractLinearDims(part) {
+    const raw = [...part.size];
+    const mat = getMaterialKey(part);
+    const match = mat.match(/(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)/i);
+    if (match) {
+      const d1 = parseFloat(match[1]);
+      const d2 = parseFloat(match[2]);
+      if (!isNaN(d1) && !isNaN(d2) && d1 > 0 && d2 > 0) {
+        let i1 = -1;
+        let i2 = -1;
+        for (let i = 0; i < 3; i++) {
+          if (Math.abs(raw[i] - d1) <= 0.5) { i1 = i; break; }
+        }
+        if (i1 !== -1) {
+          for (let i = 0; i < 3; i++) {
+            if (i !== i1 && Math.abs(raw[i] - d2) <= 0.5) { i2 = i; break; }
+          }
+        }
+        if (i1 !== -1 && i2 !== -1) {
+          const lenIdx = 3 - i1 - i2;
+          const cs = [raw[i1], raw[i2]].sort((a, b) => b - a);
+          return { length: raw[lenIdx], width: cs[0], thickness: cs[1] };
+        }
+      }
+    }
+    const sorted = [...raw].sort((a, b) => b - a);
+    return { length: sorted[0], width: sorted[1], thickness: sorted[2] };
+  }
+
+  function inferPartType(part) {
+    if (part && (part.type === 'sheet' || part.type === 'linear')) return part.type;
+    const mat = getMaterialKey(part).toLowerCase();
+    if (/\b(cls|pse|par|battens?|worktops?|t&g|tongue|cladding|studs?|rails?|joists?|timber stop|hinges?|castors?|consumer unit|cupboard)\b/i.test(mat)) {
+      return 'linear';
+    }
+    if (/\b(ply|plywood|mdf|osb|chipboard|hardboard|melamine|multiplex|sheet)\b/i.test(mat)) {
+      return 'sheet';
+    }
+    const sorted = [...part.size].sort((a, b) => b - a);
+    if (sorted[2] <= 25 && sorted[1] >= 200) {
+      return 'sheet';
+    }
+    return 'linear';
+  }
+
+  function getPartType(part) {
+    const key = getMaterialKey(part);
+    if (optTypeOverrides[key]) return optTypeOverrides[key];
+    return inferPartType(part);
+  }
+
+  function switchMaterialType(materialKey, targetType) {
+    optTypeOverrides[materialKey] = targetType;
+    renderAllCuttingViews();
+  }
+
+  function toggleHidePreExisting(checked) {
+    hidePreExisting = Boolean(checked);
+    renderAllCuttingViews();
+  }
+
+  function getPartAnchors(part) {
+    if (!part || !part.anchoredTo) return [];
+    const raw = Array.isArray(part.anchoredTo) ? part.anchoredTo : [part.anchoredTo];
+    return raw.map(v => String(v || '').trim().toLowerCase()).filter(Boolean);
+  }
+
+  function formatOverhangSummary(bp, part) {
+    if (!part || !part.overhang || typeof part.overhang !== 'object') return '';
+    const oh = part.overhang;
+    const partLookup = Object.fromEntries(bp.parts.map(p => [p.id, p]));
+    let refs = [];
+
+    if (Array.isArray(oh.relativeTo) && oh.relativeTo.length > 0) {
+      refs = oh.relativeTo.map(id => partLookup[id]).filter(Boolean);
+    } else {
+      refs = bp.parts.filter(other =>
+        other.id !== part.id &&
+        Math.abs((other.pos[1] + other.size[1]) - part.pos[1]) <= EPS_FIT
+      );
+    }
+    if (!refs.length) return '';
+
+    const rMinX = Math.min(...refs.map(r => r.pos[0]));
+    const rMaxX = Math.max(...refs.map(r => r.pos[0] + r.size[0]));
+    const rMinZ = Math.min(...refs.map(r => r.pos[2]));
+    const rMaxZ = Math.max(...refs.map(r => r.pos[2] + r.size[2]));
+
+    const vals = [
+      { k: 'left',  tag: 'L', v: rMinX - part.pos[0] },
+      { k: 'right', tag: 'R', v: (part.pos[0] + part.size[0]) - rMaxX },
+      { k: 'front', tag: 'F', v: (part.pos[2] + part.size[2]) - rMaxZ },
+      { k: 'back',  tag: 'B', v: rMinZ - part.pos[2] }
+    ].filter(x => oh[x.k] !== undefined && oh[x.k] !== null);
+
+    if (!vals.length) return '';
+    return 'Overhangs: ' + vals.map(x => `${x.tag} ${formatMm(x.v)}mm`).join(' · ');
+  }
+
+  // =========================================================================
+  // 2. CUT PROGRESS PERSISTENCE (INSTANT LOCALSTORAGE + CLOUD SYNC)
+  // =========================================================================
+  function getLocalCutStorageKey(bp, projectIdOverride) {
+    const pid = projectIdOverride !== undefined ? projectIdOverride : currentProjectId;
+    if (pid) return 'wm_cuts_' + pid;
+    const title = (bp && bp.project && bp.project.title) ? bp.project.title : 'draft';
+    return 'wm_cuts_draft_' + title.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 60);
+  }
+
+  function readLocalCutRecord(key) {
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.ids)) return parsed;
+    } catch (e) {}
+    return null;
+  }
+
+  function writeLocalCutRecord(key, idsArray) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify({
+        ids: idsArray,
+        updatedAt: Date.now()
+      }));
+    } catch (e) {}
+  }
+
+  function setsEqual(setA, arrB) {
+    if (setA.size !== arrB.length) return false;
+    for (const item of arrB) {
+      if (!setA.has(item)) return false;
+    }
+    return true;
+  }
+
+  function initCutProgressForBlueprint(bp, fromCloud) {
+    const validIds = new Set((bp.parts || []).filter(p => !isPreExisting(p)).map(p => p.id));
+    const cloudIds = Array.isArray(bp.cutProgress)
+      ? bp.cutProgress.filter(id => typeof id === 'string' && validIds.has(id))
+      : [];
+    const key = getLocalCutStorageKey(bp);
+    const localRec = readLocalCutRecord(key);
+    const localIds = localRec
+      ? localRec.ids.filter(id => typeof id === 'string' && validIds.has(id))
+      : null;
+
+    if (fromCloud) {
+      const cloudMs = currentProjectUpdatedAt ? Date.parse(currentProjectUpdatedAt) : 0;
+      if (localRec && localIds && localRec.updatedAt > (isNaN(cloudMs) ? 0 : cloudMs) + 2000) {
+        cutPartIds = new Set(localIds);
+        cutProgressDirty = !setsEqual(cutPartIds, cloudIds);
+      } else {
+        cutPartIds = new Set(cloudIds);
+        cutProgressDirty = false;
+        writeLocalCutRecord(key, Array.from(cutPartIds));
+      }
+    } else {
+      if (Array.isArray(bp.cutProgress)) {
+        cutPartIds = new Set(cloudIds);
+      } else if (currentProjectId && cutPartIds.size > 0) {
+        cutPartIds = new Set(Array.from(cutPartIds).filter(id => validIds.has(id)));
+      } else if (localIds) {
+        cutPartIds = new Set(localIds);
+      } else {
+        cutPartIds = new Set();
+      }
+      cutProgressDirty = Boolean(currentProjectId && !setsEqual(cutPartIds, cloudIds));
+      writeLocalCutRecord(key, Array.from(cutPartIds));
+    }
+
+    syncBlueprintCutProgressField();
+  }
+
+  function syncBlueprintCutProgressField() {
+    if (!currentBlueprint) return;
+    if (cutPartIds.size > 0) {
+      currentBlueprint.cutProgress = Array.from(cutPartIds);
+    } else {
+      delete currentBlueprint.cutProgress;
+    }
+  }
+
+  function persistLocalCutChange() {
+    if (!currentBlueprint) return;
+    syncBlueprintCutProgressField();
+    writeLocalCutRecord(getLocalCutStorageKey(currentBlueprint), Array.from(cutPartIds));
+    if (currentProjectId) {
+      cutProgressDirty = true;
+    }
+    renderAllCuttingViews();
+  }
+
+  function togglePartCut(partId, checked) {
+    if (!partId) return;
+    if (checked) {
+      cutPartIds.add(partId);
+    } else {
+      cutPartIds.delete(partId);
+    }
+    persistLocalCutChange();
+  }
+
+  function toggleBarCutAll(btnEl) {
+    let ids = [];
+    try {
+      ids = JSON.parse(btnEl.getAttribute('data-part-ids') || '[]');
+    } catch (e) {
+      return;
+    }
+    const markCut = btnEl.getAttribute('data-mark-cut') === '1';
+    ids.forEach(id => {
+      if (markCut) cutPartIds.add(id);
+      else cutPartIds.delete(id);
+    });
+    persistLocalCutChange();
+  }
+
+  function resetAllCuts() {
+    if (cutPartIds.size === 0) return;
+    if (!confirm('Reset all cut tick boxes for this project?')) return;
+    cutPartIds.clear();
+    persistLocalCutChange();
+    showToast('Cut progress reset');
+  }
+
+  function syncCutProgressToCloud() {
+    if (!HAS_GAS || !currentProjectId || !currentBlueprint) return;
+    saveCurrentProject(false);
+  }
+
+  // =========================================================================
+  // 3. SCRIPT PROPERTIES CLOUD SYNC
+  // =========================================================================
+  function setLoading(active, text) {
+    document.getElementById('loadingText').textContent = text || 'Syncing with Cloud Storage...';
+    const overlay = document.getElementById('loadingOverlay');
+    const dismissBtn = document.getElementById('btnDismissLoading');
+    overlay.classList.toggle('hidden', !active);
+    clearTimeout(loadingTimer);
+    dismissBtn.classList.add('hidden');
+    if (active) {
+      loadingTimer = setTimeout(() => {
+        dismissBtn.classList.remove('hidden');
+      }, 8000);
+    }
+  }
+
+  function updateStorageBadge(storage) {
+    const el = document.getElementById('storageBadge');
+    if (!storage || !storage.maxBytes) {
+      el.classList.add('hidden');
+      return;
+    }
+    const usedKb = Math.max(1, Math.round(storage.usedBytes / 1024));
+    const maxKb = Math.round(storage.maxBytes / 1024);
+    el.textContent = `${usedKb} / ${maxKb} KB`;
+    el.classList.remove('hidden');
+  }
+
+  function refreshProjectList(showFeedback, onDone) {
+    if (!HAS_GAS) return;
+    const sel = document.getElementById('projectSelect');
+    sel.disabled = true;
+
+    google.script.run
+      .withSuccessHandler(res => {
+        savedProjects = (res && Array.isArray(res.projects)) ? res.projects : [];
+        updateStorageBadge(res && res.storage);
+        renderProjectDropdown();
+        sel.disabled = false;
+        if (showFeedback) showToast(`Synced ${savedProjects.length} saved project${savedProjects.length === 1 ? '' : 's'}`);
+        if (typeof onDone === 'function') onDone();
+      })
+      .withFailureHandler(err => {
+        sel.innerHTML = '<option value="">Could not load projects</option>';
+        sel.disabled = false;
+        showToast('Sync error: ' + (err && err.message ? err.message : err), true);
+      })
+      .listProjects();
+  }
+
+  function renderProjectDropdown() {
+    const sel = document.getElementById('projectSelect');
+    const countLabel = savedProjects.length
+      ? `-- Saved Projects (${savedProjects.length}) --`
+      : '-- No Saved Projects Yet --';
+
+    sel.innerHTML = `<option value="">${countLabel}</option>` + savedProjects.map(p => {
+      const dateStr = formatShortDate(p.updatedAt);
+      const label = dateStr ? `${p.title} (${dateStr})` : p.title;
+      return `<option value="${escapeHtml(p.id)}">${escapeHtml(label)}</option>`;
+    }).join('');
+
+    sel.value = currentProjectId || '';
+  }
+
+  function handleProjectSelect(projectId) {
+    if (!projectId) return;
+    loadProjectFromCloud(projectId);
+  }
+
+  function loadProjectFromCloud(projectId) {
+    if (!HAS_GAS || !projectId) return;
+    setLoading(true, 'Loading manual...');
+
+    google.script.run
+      .withSuccessHandler(res => {
+        setLoading(false);
+        currentProjectId = res.id;
+        currentProjectUpdatedAt = res.updatedAt;
+        hasUnsavedChanges = false;
+        hidePreExisting = true;
+        document.getElementById('jsonInput').value = res.json;
+        document.getElementById('projectSelect').value = res.id;
+        processBlueprint(true);
+      })
+      .withFailureHandler(err => {
+        setLoading(false);
+        document.getElementById('projectSelect').value = currentProjectId || '';
+        showToast('Load failed: ' + (err && err.message ? err.message : err), true);
+      })
+      .loadProject(projectId);
+  }
+
+  function saveCurrentProject(forceNew) {
+    if (!HAS_GAS) {
+      showToast('Deploy in Google Apps Script to enable Cloud Sync', true);
+      return;
+    }
+    if (!currentBlueprint) {
+      showToast('Validate a blueprint before saving', true);
+      return;
+    }
+
+    syncBlueprintCutProgressField();
+    const targetId = forceNew ? null : currentProjectId;
+    const payload = JSON.stringify(currentBlueprint);
+    setLoading(true, targetId ? 'Updating saved manual...' : 'Compressing & saving to Cloud...');
+
+    google.script.run
+      .withSuccessHandler(res => {
+        setLoading(false);
+        currentProjectId = res.id;
+        currentProjectUpdatedAt = res.updatedAt;
+        hasUnsavedChanges = false;
+        cutProgressDirty = false;
+        writeLocalCutRecord(getLocalCutStorageKey(currentBlueprint, res.id), Array.from(cutPartIds));
+        updateStorageBadge(res.storage);
+        updateCloudControls();
+        renderCutProgressControls();
+        refreshProjectList(false);
+        showToast(targetId ? 'Updated in Cloud Storage!' : 'Saved to Cloud Storage!');
+      })
+      .withFailureHandler(err => {
+        setLoading(false);
+        showToast('Save failed: ' + (err && err.message ? err.message : err), true);
+      })
+      .saveProject(payload, targetId);
+  }
+
+  function deleteCurrentProject() {
+    if (!HAS_GAS || !currentProjectId) return;
+    const title = (currentBlueprint && currentBlueprint.project && currentBlueprint.project.title) || 'this project';
+    if (!confirm(`Permanently delete "${title}" from Cloud Storage?`)) return;
+
+    const deletedKey = getLocalCutStorageKey(currentBlueprint, currentProjectId);
+    setLoading(true, 'Deleting manual...');
+    google.script.run
+      .withSuccessHandler(res => {
+        setLoading(false);
+        try { window.localStorage.removeItem(deletedKey); } catch (e) {}
+        currentProjectId = null;
+        currentProjectUpdatedAt = null;
+        currentBlueprint = null;
+        hasUnsavedChanges = false;
+        cutPartIds = new Set();
+        cutProgressDirty = false;
+        updateStorageBadge(res && res.storage);
+        document.getElementById('jsonInput').value = '';
+        refreshProjectList(false);
+        showView('loader');
+        showToast('Project deleted');
+      })
+      .withFailureHandler(err => {
+        setLoading(false);
+        showToast('Delete failed: ' + (err && err.message ? err.message : err), true);
+      })
+      .deleteProject(currentProjectId);
+  }
+
+  function exportCurrentJson() {
+    if (!currentBlueprint) return;
+    syncBlueprintCutProgressField();
+    const title = (currentBlueprint.project && currentBlueprint.project.title) || 'workshop_manual';
+    const safeName = title.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50) || 'workshop_manual';
+    const blob = new Blob([JSON.stringify(currentBlueprint, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeName}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast('JSON backup downloaded');
+  }
+
+  function updateCloudControls() {
+    const pill = document.getElementById('cloudStatusPill');
+    const btnSave = document.getElementById('btnSavePrimary');
+    const btnCopy = document.getElementById('btnSaveAsNew');
+    const btnDel = document.getElementById('btnDeleteProject');
+
+    if (!HAS_GAS) {
+      pill.textContent = 'Local Preview';
+      pill.className = 'cloud-pill unsaved';
+      btnSave.classList.add('hidden');
+      btnCopy.classList.add('hidden');
+      btnDel.classList.add('hidden');
+      return;
+    }
+
+    if (currentProjectId) {
+      const savedDate = formatShortDate(currentProjectUpdatedAt);
+      pill.textContent = hasUnsavedChanges ? 'Edited (Unsaved)' : `Saved in Cloud${savedDate ? ' • ' + savedDate : ''}`;
+      pill.className = hasUnsavedChanges ? 'cloud-pill unsaved' : 'cloud-pill';
+      btnSave.textContent = 'Update Saved';
+      btnCopy.classList.remove('hidden');
+      btnDel.classList.remove('hidden');
+    } else {
+      pill.textContent = 'Unsaved Draft';
+      pill.className = 'cloud-pill unsaved';
+      btnSave.textContent = 'Save to Cloud';
+      btnCopy.classList.add('hidden');
+      btnDel.classList.add('hidden');
+    }
+
+    document.getElementById('projectSelect').value = currentProjectId || '';
+  }
+
+  function openLoader(startFresh) {
+    if (startFresh) {
+      currentProjectId = null;
+      currentProjectUpdatedAt = null;
+      hasUnsavedChanges = false;
+      hidePreExisting = true;
+      cutPartIds = new Set();
+      cutProgressDirty = false;
+      document.getElementById('jsonInput').value = '';
+      document.getElementById('projectSelect').value = '';
+    }
+    showView('loader');
+  }
+
+  // =========================================================================
+  // 4. APP FLOW & VIEW NAVIGATION
+  // =========================================================================
+function showView(name) {
+    document.getElementById('viewLoader').classList.toggle('hidden', name !== 'loader');
+    document.getElementById('viewErrors').classList.toggle('hidden', name !== 'errors');
+    document.getElementById('viewBooklet').classList.toggle('hidden', name !== 'booklet');
+    document.getElementById('bottomNav').classList.toggle('hidden', name !== 'booklet');
+
+    const offcutsEl = document.getElementById('viewOffcuts');
+    if (offcutsEl) offcutsEl.classList.toggle('hidden', name !== 'offcuts');
+
+    const offcutsNavBtn = document.getElementById('btnOffcutsNav');
+    if (offcutsNavBtn) offcutsNavBtn.classList.toggle('active', name === 'offcuts');
+  }
+
+  function shouldDefaultWallOn(bp) {
+    if (bp.room) {
+      return Boolean(bp.room.backWall !== false || bp.room.leftWall || bp.room.rightWall);
+    }
+    const hasWallAnchor = bp.parts.some(p =>
+      getPartAnchors(p).some(a => a === 'back_wall' || a === 'left_wall' || a === 'right_wall')
+    );
+    if (hasWallAnchor) return true;
+
+    const firstIds = (bp.steps && bp.steps[0] && bp.steps[0].addParts) || [];
+    const firstParts = bp.parts.filter(p => firstIds.includes(p.id));
+    return firstParts.some(p => p.pos[2] <= EPS_FIT && p.pos[1] > EPS_FIT);
+  }
+
+  function syncWallButtonUI() {
+    const btn = document.getElementById('btnWall');
+    btn.textContent = `Wall: ${wallVisible ? 'On' : 'Off'}`;
+    btn.classList.toggle('btn-toggle-on', wallVisible);
+    document.getElementById('legendWall').classList.toggle('hidden', !wallVisible);
+  }
+
+  function processBlueprint(fromCloud) {
+    const raw = document.getElementById('jsonInput').value.trim();
+    if (!raw) {
+      showToast('Paste a JSON blueprint first', true);
+      return;
+    }
+
+    let parsed;
+    try {
+      const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+      parsed = JSON.parse(cleaned);
+    } catch (e) {
+      currentErrors = [{ code: 'JSON_SYNTAX', part: 'Input', message: 'Could not parse JSON: ' + e.message }];
+      renderErrors(currentErrors);
+      showView('errors');
+      return;
+    }
+
+    try {
+      const errs = validateBlueprint(parsed);
+      if (errs.length > 0) {
+        currentErrors = errs;
+        renderErrors(errs);
+        showView('errors');
+        return;
+      }
+
+      currentBlueprint = parsed;
+      optGroupStockConfig = {};
+      optSheetConfig = {};
+      optTypeOverrides = {};
+      initCutProgressForBlueprint(parsed, fromCloud);
+
+      if (!fromCloud && currentProjectId) {
+        hasUnsavedChanges = true;
+      }
+      currentPageIndex = 0;
+      explodeActive = false;
+      document.getElementById('btnExplode').textContent = 'Explode: Off';
+      wallVisible = shouldDefaultWallOn(parsed);
+      syncWallButtonUI();
+
+      buildBookletStaticPages(parsed);
+      updateCloudControls();
+      showView('booklet');
+      renderCurrentPage();
+    } catch (err) {
+      setLoading(false);
+      currentErrors = [{ code: 'RUNTIME_ERROR', part: 'App', message: 'Failed to build manual: ' + (err && err.message ? err.message : err) }];
+      renderErrors(currentErrors);
+      showView('errors');
+    }
+  }
+
+  function renderErrors(errs) {
+    document.getElementById('errorSummary').textContent =
+      `Found ${errs.length} issue${errs.length === 1 ? '' : 's'} that must be corrected before cutting timber.`;
+
+    document.getElementById('errorList').innerHTML = errs.map(e => `
+      <div class="error-item">
+        <div>
+          <span class="error-tag">${escapeHtml(e.code)}</span>
+          <span class="error-part">${escapeHtml(e.part)}</span>
+        </div>
+        <div class="error-detail">${escapeHtml(e.message)}</div>
+        ${e.math ? `<div class="error-math">${escapeHtml(e.math)}</div>` : ''}
+      </div>
+    `).join('');
+  }
+
+  function buildBookletStaticPages(bp) {
+    document.getElementById('projectTitle').textContent = bp.project.title;
+    const td = bp.project.targetDimensions;
+    const dimText = td ? `${formatMm(td.x)}mm (W) × ${formatMm(td.y)}mm (H) × ${formatMm(td.z)}mm (D)` : '';
+    document.getElementById('projectMeta').textContent =
+      [bp.project.description, dimText].filter(Boolean).join(' • ');
+
+    renderAllCuttingViews();
+
+    const tools = bp.tools || [];
+    document.getElementById('toolsList').innerHTML = tools.length
+      ? tools.map(t => `<li><span>${escapeHtml(typeof t === 'string' ? t : t.name)}</span></li>`).join('')
+      : '<li style="color:var(--muted)">No tools listed.</li>';
+
+    const hw = bp.hardware || [];
+    document.getElementById('hardwareList').innerHTML = hw.length
+      ? hw.map(h => `
+          <li>
+            <span>${escapeHtml(typeof h === 'string' ? h : h.name)}</span>
+            ${h.qty ? `<span class="qty-badge">${escapeHtml(String(h.qty))}</span>` : ''}
+          </li>
+        `).join('')
+      : '<li style="color:var(--muted)">No fixings listed.</li>';
+
+    const totalPages = 2 + bp.steps.length;
+    const pills = document.getElementById('pagePills');
+    pills.innerHTML = '';
+    for (let i = 0; i < totalPages; i++) {
+      const btn = document.createElement('button');
+      btn.className = 'pill';
+      btn.textContent = i === 0 ? '1. Parts & Cuts' : i === 1 ? '2. Tools' : `Step ${i - 1}`;
+      btn.onclick = () => { currentPageIndex = i; renderCurrentPage(); };
+      pills.appendChild(btn);
+    }
+  }
+
+  function renderCurrentPage() {
+    const bp = currentBlueprint;
+    const totalPages = 2 + bp.steps.length;
+
+    document.querySelectorAll('#pagePills .pill').forEach((el, idx) => {
+      el.classList.toggle('active', idx === currentPageIndex);
+      if (idx === currentPageIndex) el.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    });
+
+    document.getElementById('progressFill').style.width = `${((currentPageIndex + 1) / totalPages) * 100}%`;
+    document.getElementById('btnPrev').disabled = currentPageIndex === 0;
+    document.getElementById('btnNext').disabled = currentPageIndex === totalPages - 1;
+    document.getElementById('navLabel').textContent = `Page ${currentPageIndex + 1} of ${totalPages}`;
+
+    document.getElementById('pageCuttingList').classList.toggle('hidden', currentPageIndex !== 0);
+    document.getElementById('pageTools').classList.toggle('hidden', currentPageIndex !== 1);
+    document.getElementById('pageStep').classList.toggle('hidden', currentPageIndex < 2);
+
+    if (currentPageIndex >= 2) {
+      const stepIdx = currentPageIndex - 2;
+      const step = bp.steps[stepIdx];
+      document.getElementById('stepBadge').textContent = stepIdx + 1;
+      document.getElementById('stepTitle').textContent = `Step ${stepIdx + 1}: ${step.title}`;
+      document.getElementById('stepDescription').textContent = step.description || '';
+
+      const partLookup = Object.fromEntries(bp.parts.map(p => [p.id, p]));
+      document.getElementById('stepPartsList').innerHTML = (step.addParts || []).map(id => {
+        const p = partLookup[id];
+        const isSheet = getPartType(p) === 'sheet';
+        const dims = isSheet
+          ? [...p.size].sort((a, b) => b - a)
+          : (() => { const ld = extractLinearDims(p); return [ld.length, ld.width, ld.thickness]; })();
+        const isPre = isPreExisting(p);
+        const isCut = !isPre && cutPartIds.has(p.id);
+        const preBadge = isPre ? '<span class="preexisting-badge">Pre-existing</span>' : '';
+        const cutBadge = isCut ? '<span class="cut-done-badge">✓ Cut</span>' : '';
+        const wallAnchors = getPartAnchors(p).filter(a => a !== 'floor');
+        const badges = wallAnchors.map(a =>
+          `<span class="anchor-badge">${escapeHtml(ANCHOR_LABELS[a] || a)}</span>`
+        ).join('');
+        const dimColor = isPre ? 'var(--muted)' : (isCut ? '#4ade80' : '#fde68a');
+        const ohText = formatOverhangSummary(bp, p);
+        return `
+          <div class="step-part-row">
+            <div class="step-part-main">
+              <span><strong>${escapeHtml(p.name || p.id)}</strong> <span style="color:var(--muted)">(${escapeHtml(p.material || '')})</span>${preBadge}${cutBadge}${badges}</span>
+              <span class="mono" style="color:${dimColor};">${formatMm(dims[0])}×${formatMm(dims[1])}×${formatMm(dims[2])}</span>
+            </div>
+            ${ohText ? `<div class="overhang-note">${escapeHtml(ohText)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+
+      document.getElementById('stepHardwareBox').innerHTML =
+        step.hardware ? `<strong>Fixings:</strong> ${escapeHtml(step.hardware)}` : '';
+
+      const tipBox = document.getElementById('stepTip');
+      if (step.tip) {
+        tipBox.textContent = 'Tip: ' + step.tip;
+        tipBox.classList.remove('hidden');
+      } else {
+        tipBox.classList.add('hidden');
+      }
+
+      requestAnimationFrame(() => {
+        try {
+          renderStep3D(bp, stepIdx);
+        } catch (err) {
+          showToast('3D view error: ' + (err && err.message ? err.message : err), true);
+        }
+      });
+    }
+  }
+
+  function changePage(delta) {
+    const totalPages = 2 + currentBlueprint.steps.length;
+    const next = currentPageIndex + delta;
+    if (next >= 0 && next < totalPages) {
+      currentPageIndex = next;
+      renderCurrentPage();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !document.getElementById('copyModal').classList.contains('hidden')) {
+      closeCopyModal();
+      return;
+    }
+    if (!currentBlueprint || document.getElementById('viewBooklet').classList.contains('hidden')) return;
+    if (['TEXTAREA', 'SELECT', 'INPUT'].includes(e.target.tagName)) return;
+    if (e.key === 'ArrowRight') changePage(1);
+    if (e.key === 'ArrowLeft') changePage(-1);
+  });
+
+  // =========================================================================
+  // 5. HELPERS, MOBILE-SAFE COPY MODAL & DEMOS
+  // =========================================================================
+  function formatMm(val) {
+    const rounded = Math.round(val * 100) / 100;
+    return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+  }
+
+  function openCopyModal(text, title) {
+    document.getElementById('copyModalTitle').textContent = title || 'Copy Text';
+    document.getElementById('copyModalHint').textContent = 'Tap Select All, then press Copy (or long-press the highlighted text).';
+    const ta = document.getElementById('copyModalText');
+    ta.value = text;
+    document.getElementById('copyModal').classList.remove('hidden');
+    setTimeout(() => {
+      ta.focus();
+      ta.select();
+      try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+    }, 30);
+  }
+
+  function closeCopyModal() {
+    document.getElementById('copyModal').classList.add('hidden');
+  }
+
+  function selectAllCopyModal() {
+    const ta = document.getElementById('copyModalText');
+    ta.focus();
+    ta.select();
+    try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+  }
+
+  function tryCopyFromModal() {
+    const ta = document.getElementById('copyModalText');
+    selectAllCopyModal();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch (e) {
+      copied = false;
+    }
+    if (copied) {
+      closeCopyModal();
+      showToast('Copied!');
+    } else {
+      document.getElementById('copyModalHint').textContent = 'Text is selected — press Ctrl+C / Cmd+C or long-press and tap Copy.';
+    }
+  }
+
+  function copyText(text, successMsg, modalTitle) {
+    if (HAS_GAS && IS_MOBILE_UA) {
+      openCopyModal(text, modalTitle || 'Copy Text');
+      return;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(() => showToast(successMsg))
+        .catch(() => openCopyModal(text, modalTitle || 'Copy Text'));
+    } else {
+      openCopyModal(text, modalTitle || 'Copy Text');
+    }
+  }
+
+  function copyErrorReport() {
+    const lines = [
+      'My woodworking validator found these dimensional/fit errors in the JSON blueprint. Please fix the geometry, update any matching measurements mentioned in the step descriptions, and output the complete corrected JSON:',
+      ''
+    ];
+    currentErrors.forEach((e, i) => {
+      lines.push(`${i + 1}. [${e.code}] ${e.part}: ${e.message}${e.math ? ' (' + e.math + ')' : ''}`);
+    });
+    copyText(lines.join('\n'), 'Error report copied for Gemini!', 'Error Report for Gemini');
+  }
+
+  function copyGeminiPrompt() {
+    const prompt = `Output our woodworking design as a single valid JSON object matching this exact schema (all dimensions in mm; X = left-to-right width, Y = floor-up height starting at 0, Z = back-to-front depth with Z=0 as the back wall):
+
+{
+  "project": {
+    "title": "Project Name",
+    "description": "Short summary",
+    "targetDimensions": { "x": 1598.5, "y": 900, "z": 620 }
+  },
+  "room": {
+    "backWall": true,
+    "leftWall": false,
+    "rightWall": false,
+    "wallHeight": 2140,
+    "studSpacing": 400
+  },
+  "tools": ["Circular saw", "Drill/driver", "Pocket hole jig", "Spirit level"],
+  "hardware": [
+    { "name": "64mm pocket hole screws", "qty": "32" }
+  ],
+  "parts": [
+    {
+      "id": "unique_snake_case_id",
+      "name": "Readable Part Name",
+      "material": "38x89mm CLS",
+      "type": "linear",
+      "pos": [0, 0, 0],
+      "size": [38, 860, 89],
+      "color": "#c89b6e",
+      "preExisting": false,
+      "anchoredTo": "back_wall",
+      "fitsBetween": { "axis": "x", "from": "part_a_id", "to": "part_b_id" },
+      "overhang": { "relativeTo": ["leg_bl", "leg_br", "leg_fl", "leg_fr"], "left": 50, "right": 48.5, "front": 20, "back": 0 }
+    }
+  ],
+  "steps": [
+    {
+      "title": "Step title",
+      "description": "Clear assembly instructions for this step.",
+      "addParts": ["part_id_1", "part_id_2"],
+      "hardware": "8x 64mm pocket screws",
+      "tip": "Optional jig or clamping advice"
+    }
+  ]
+}
+
+Rules:
+1. "pos" is the minimum corner [minX, minY, minZ] and "size" is [sizeX, sizeY, sizeZ].
+2. Parts must touch flush without overlapping (unless "allowOverlapWith": ["other_id"] is set for intentional joinery).
+3. Include "fitsBetween" on EVERY spanning rail, apron, stretcher, shelf, or centre brace so the validator can verify clear inner gaps.
+4. Include "overhang" on EVERY worktop, desktop, or overhanging lid specifying exact left/right/front/back overhang in mm (or { "min": N } for minimum vice/clamp/socket clearances) relative to the supporting frame parts.
+5. For wall-mounted or floating builds, set "anchoredTo": "back_wall" (or "left_wall" / "right_wall", or an array of walls) on every piece screwed directly into a wall, flush against that wall plane.
+6. Include the optional "room" block whenever a build mounts to or sits against a wall.
+7. For existing room fixtures, walls, battens, cladding, or adjacent cupboards included only for clearance/mounting context (no cutting or buying needed), set "preExisting": true. Omit or set false on new parts to cut.
+8. Optionally set "type": "sheet" for plywood/MDF/OSB panels (routed to the 2D sheet visualizer) or "type": "linear" for CLS/PSE/battens/worktops (routed to the 1D length optimizer). If omitted, the app auto-detects from material name.`;
+
+    copyText(prompt, 'Gemini schema prompt copied!', 'Gemini Schema Prompt');
+  }
+
+  function formatShortDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  }
+
+  function showToast(msg, isError) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.style.background = isError ? '#ef4444' : '#22c55e';
+    t.style.color = isError ? '#ffffff' : '#052e16';
+    t.classList.add('show');
+    setTimeout(() => t.classList.remove('show'), 2400);
+  }
+
+  function escapeHtml(str) {
+    return String(str).replace(/[&<>"']/g, m => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[m]));
+  }
+
+  function getSampleWallCabinet() {
+    return {
+      project: {
+        title: "700mm Floating Wall Cabinet",
+        description: "Purely wall-mounted 18mm birch ply carcase anchored on CLS wall rails (zero floor legs)",
+        targetDimensions: { x: 700, y: 600, z: 300 }
+      },
+      room: {
+        backWall: true,
+        wallHeight: 2140,
+        studSpacing: 400
+      },
+      tools: [
+        "Circular saw with straight-edge guide",
+        "Combi drill & impact driver",
+        "Stud finder & spirit level",
+        "Pocket hole jig & bar clamps"
+      ],
+      hardware: [
+        { name: "5 x 80mm wood screws (wall rails into studs)", qty: "8" },
+        { name: "4 x 45mm carcass wood screws", qty: "24" },
+        { name: "PVA wood glue", qty: "1 bottle" }
+      ],
+      parts: [
+        {
+          id: "wall_rail_top",
+          name: "Top Wall Mounting Rail",
+          material: "38x89mm CLS",
+          pos: [18, 1693, 0],
+          size: [664, 89, 38],
+          color: "#d6b588",
+          anchoredTo: "back_wall",
+          fitsBetween: { axis: "x", from: "side_left", to: "side_right" }
+        },
+        {
+          id: "wall_rail_bot",
+          name: "Bottom Wall Mounting Rail",
+          material: "38x89mm CLS",
+          pos: [18, 1218, 0],
+          size: [664, 89, 38],
+          color: "#d6b588",
+          anchoredTo: "back_wall",
+          fitsBetween: { axis: "x", from: "side_left", to: "side_right" }
+        },
+        {
+          id: "back_panel",
+          name: "Recessed Back Panel",
+          material: "18mm Birch Ply",
+          pos: [18, 1307, 0],
+          size: [664, 386, 18],
+          color: "#c8a986",
+          fitsBetween: { axis: "y", from: "wall_rail_bot", to: "wall_rail_top" }
+        },
+        {
+          id: "side_left",
+          name: "Left Carcase Side",
+          material: "18mm Birch Ply",
+          pos: [0, 1200, 0],
+          size: [18, 600, 300],
+          color: "#d9bc97"
+        },
+        {
+          id: "side_right",
+          name: "Right Carcase Side",
+          material: "18mm Birch Ply",
+          pos: [682, 1200, 0],
+          size: [18, 600, 300],
+          color: "#d9bc97"
+        },
+        {
+          id: "top_panel",
+          name: "Top Carcase Panel",
+          material: "18mm Birch Ply",
+          pos: [18, 1782, 0],
+          size: [664, 18, 300],
+          color: "#d9bc97",
+          fitsBetween: { axis: "x", from: "side_left", to: "side_right" }
+        },
+        {
+          id: "bottom_panel",
+          name: "Bottom Carcase Panel",
+          material: "18mm Birch Ply",
+          pos: [18, 1200, 0],
+          size: [664, 18, 300],
+          color: "#d9bc97",
+          fitsBetween: { axis: "x", from: "side_left", to: "side_right" }
+        },
+        {
+          id: "shelf_mid",
+          name: "Fixed Centre Shelf",
+          material: "18mm Birch Ply",
+          pos: [18, 1491, 18],
+          size: [664, 18, 282],
+          color: "#e2c7a4",
+          fitsBetween: { axis: "x", from: "side_left", to: "side_right" }
+        }
+      ],
+      steps: [
+        {
+          title: "Anchor Top & Bottom Wall Rails",
+          description: "Locate wall studs at 400mm centres. Fix the bottom 664mm rail with its lower edge at 1218mm and the top 664mm rail with its upper edge at 1782mm, ensuring both sit dead level and vertically aligned.",
+          addParts: ["wall_rail_top", "wall_rail_bot"],
+          hardware: "8x 5x80mm wood screws into wall studs",
+          tip: "Use a 386mm spacer block between the two rails to guarantee the exact gap for the recessed back panel."
+        },
+        {
+          title: "Fit the Recessed Back Panel",
+          description: "Slot the 664x386mm 18mm birch ply back panel flush against the wall between the top and bottom rails and glue/pin it in place.",
+          addParts: ["back_panel"],
+          hardware: "PVA glue + 4x pocket screws into rails"
+        },
+        {
+          title: "Fix Left & Right Carcase Sides",
+          description: "Clamp the 600x300mm side panels flush with the back wall and overhanging 18mm above the top rail and below the bottom rail so the top and bottom panels sit flush.",
+          addParts: ["side_left", "side_right"],
+          hardware: "8x 4x45mm screws into wall rail ends + PVA glue"
+        },
+        {
+          title: "Install Top, Bottom & Fixed Shelf",
+          description: "Fit the 664x300mm top and bottom panels flush with the side edges, then secure the 664x282mm fixed centre shelf at 1491mm (flush against the recessed back panel).",
+          addParts: ["top_panel", "bottom_panel", "shelf_mid"],
+          hardware: "16x 4x45mm screws through sides + PVA glue",
+          tip: "Pre-drill and countersink the 18mm ply sides to prevent splitting."
+        }
+      ]
+    };
+  }
+
+  function getSampleWorkbench(withBug) {
+    return {
+      project: {
+        title: "Workbench (38x89 CLS + 1424mm Aprons)",
+        description: "38x89mm CLS pocket-hole workbench (1500mm frame under 1598.5mm oak worktop with side & front clamp overhangs)",
+        targetDimensions: { x: 1598.5, y: 900, z: 620 }
+      },
+      room: {
+        backWall: true,
+        wallHeight: 2140,
+        studSpacing: 400
+      },
+      tools: [
+        "Circular saw or mitre saw",
+        "Combi drill & impact driver",
+        "Pocket hole jig & face clamp",
+        "Bar clamps or F-clamps (2x 600mm+)",
+        "Tape measure, pencil & speed square",
+        "Spirit level"
+      ],
+      hardware: [
+        { name: "64mm (2-1/2\") coarse-thread pocket hole screws", qty: "32" },
+        { name: "5 x 80mm multi-purpose wood screws (worktop underside)", qty: "8" },
+        { name: "Steel washers (for oversized worktop clearance holes)", qty: "8" },
+        { name: "PVA wood glue", qty: "1 bottle" }
+      ],
+      parts: [
+        { id: "leg_bl", name: "Back-Left Leg", material: "38x89mm CLS", pos: [50, 0, 0], size: [38, 860, 89], color: "#cfa678" },
+        { id: "leg_br", name: "Back-Right Leg", material: "38x89mm CLS", pos: [1512, 0, 0], size: [38, 860, 89], color: "#cfa678" },
+        { id: "leg_fl", name: "Front-Left Leg", material: "38x89mm CLS", pos: [50, 0, 511], size: [38, 860, 89], color: "#cfa678" },
+        { id: "leg_fr", name: "Front-Right Leg", material: "38x89mm CLS", pos: [1512, 0, 511], size: [38, 860, 89], color: "#cfa678" },
+
+        { id: "rail_top_left", name: "Top Left Side Stretcher", material: "38x89mm CLS", pos: [50, 771, 89], size: [38, 89, 422], color: "#d6b588", fitsBetween: { axis: "z", from: "leg_bl", to: "leg_fl" } },
+        { id: "rail_bot_left", name: "Bottom Left Side Stretcher", material: "38x89mm CLS", pos: [50, 100, 89], size: [38, 89, 422], color: "#d6b588", fitsBetween: { axis: "z", from: "leg_bl", to: "leg_fl" } },
+        { id: "rail_top_right", name: "Top Right Side Stretcher", material: "38x89mm CLS", pos: [1512, 771, 89], size: [38, 89, 422], color: "#d6b588", fitsBetween: { axis: "z", from: "leg_br", to: "leg_fr" } },
+        { id: "rail_bot_right", name: "Bottom Right Side Stretcher", material: "38x89mm CLS", pos: [1512, 100, 89], size: [38, 89, 422], color: "#d6b588", fitsBetween: { axis: "z", from: "leg_br", to: "leg_fr" } },
+
+        { id: "apron_top_back", name: "Top Back Apron", material: "38x89mm CLS", pos: [88, 771, 0], size: [1424, 89, 38], color: "#d6b588", fitsBetween: { axis: "x", from: "leg_bl", to: "leg_br" } },
+        { id: "apron_top_front", name: "Top Front Apron", material: "38x89mm CLS", pos: [88, 771, 562], size: [1424, 89, 38], color: "#d6b588", fitsBetween: { axis: "x", from: "leg_fl", to: "leg_fr" } },
+        { id: "rail_bot_back", name: "Bottom Back Stretcher", material: "38x89mm CLS", pos: [88, 100, 0], size: [1424, 89, 38], color: "#d6b588", fitsBetween: { axis: "x", from: "leg_bl", to: "leg_br" } },
+        {
+          id: "brace_top_centre",
+          name: "Top Centre Brace",
+          material: "38x89mm CLS",
+          pos: [781, 771, 38],
+          size: [38, 89, withBug ? 422 : 524],
+          color: "#d6b588",
+          fitsBetween: { axis: "z", from: "apron_top_back", to: "apron_top_front" }
+        },
+        {
+          id: "worktop",
+          name: "Solid Oak Worktop (Shared 3m Slab)",
+          material: "40mm Solid Oak",
+          pos: [0, 860, 0],
+          size: [1598.5, 40, 620],
+          color: "#9c6644",
+          overhang: {
+            relativeTo: ["leg_bl", "leg_br", "leg_fl", "leg_fr"],
+            left: 50,
+            right: 48.5,
+            front: 20,
+            back: 0
+          }
+        }
+      ],
+      steps: [
+        {
+          title: "Build Left Leg Frame",
+          description: "Drill two pocket holes on the inner face at each end of both 422mm side stretchers. Lay the Back-Left and Front-Left 860mm CLS legs flat with the 89mm faces aligned front-to-back. Glue and pocket-screw the Top Left Side Stretcher flush at 860mm and the Bottom Left Side Stretcher at 100mm.",
+          addParts: ["leg_bl", "leg_fl", "rail_top_left", "rail_bot_left"],
+          hardware: "8x 64mm pocket hole screws + PVA glue",
+          tip: "Check both diagonals are equal before driving the final screws."
+        },
+        {
+          title: "Build Right Leg Frame",
+          description: "Repeat Step 1 as a mirror image so pocket holes stay hidden on the inside faces.",
+          addParts: ["leg_br", "leg_fr", "rail_top_right", "rail_bot_right"],
+          hardware: "8x 64mm pocket hole screws + PVA glue"
+        },
+        {
+          title: "Connect Side Frames with 1424mm Aprons & Back Rail",
+          description: "Drill two pocket holes on the inner face at each end of the three 1424mm rails. Stand both side frames upright and join them with the Top Back Apron, Top Front Apron (flush at 860mm), and Bottom Back Stretcher (at 100mm), leaving the lower front open for storage.",
+          addParts: ["apron_top_back", "apron_top_front", "rail_bot_back"],
+          hardware: "12x 64mm pocket hole screws + PVA glue"
+        },
+        {
+          title: "Fit the 524mm Top Centre Brace",
+          description: "Mark the centreline at 750mm along the frame (800mm from worktop left edge; brace edges at 781mm and 819mm). Glue and pocket-screw the 524mm Top Centre Brace flush with the top of both aprons.",
+          addParts: ["brace_top_centre"],
+          hardware: "4x 64mm pocket hole screws + PVA glue"
+        },
+        {
+          title: "Cut & Mount the 1598.5mm Solid Oak Worktop",
+          description: "Cut 1598.5mm from the 3000mm oak slab (with a 3mm kerf, this leaves the exact 1398.5mm craft bench slab). Position flush to the back wall with 50mm left, 48.5mm right, and 20mm front overhangs, then fix from underneath through oversized 8mm clearance holes with steel washers.",
+          addParts: ["worktop"],
+          hardware: "8x 5x80mm wood screws + 8x steel washers from underside",
+          tip: "Side and front overhangs give full clearance for clamps and vice mounting."
+        }
+      ]
+    };
+  }
+
+  function loadDemo(type) {
+    currentProjectId = null;
+    currentProjectUpdatedAt = null;
+    hasUnsavedChanges = false;
+    hidePreExisting = true;
+    cutPartIds = new Set();
+    cutProgressDirty = false;
+    const sample = type === 'wall'
+      ? getSampleWallCabinet()
+      : getSampleWorkbench(type === 'buggy');
+    document.getElementById('jsonInput').value = JSON.stringify(sample, null, 2);
+    processBlueprint(false);
+  }
+</script>

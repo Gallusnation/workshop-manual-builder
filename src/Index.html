@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Workshop Manual Builder</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <?!= include('Css_Main'); ?>
+  <?!= include('Css_Offcuts'); ?>
+</head>
+<body data-initial-project="<?= initialProjectId ?>">
+
+  <header>
+    <div class="brand">
+      <span>Workshop Manual</span>
+      <span class="brand-badge">Cloud Sync</span>
+      <span id="storageBadge" class="storage-badge hidden"></span>
+    </div>
+    <div class="header-controls">
+      <select id="projectSelect" onchange="handleProjectSelect(this.value)" aria-label="Saved projects">
+        <option value="">Loading saved projects...</option>
+      </select>
+      <button class="btn-sm" onclick="refreshProjectList(true)" title="Refresh saved projects">↻</button>
+      <button id="btnOffcutsNav" class="btn-sm btn-offcuts-nav" onclick="openOffcutsView()" title="Manage offcuts inventory">
+        <span>Offcuts</span>
+        <span id="offcutsNavCount" class="nav-count-badge">0</span>
+      </button>
+      <button id="btnNewDesign" class="btn-sm" onclick="openLoader(true)">+ New</button>
+    </div>
+  </header>
+
+  <main>
+    <?!= include('View_Manual'); ?>
+    <?!= include('View_Offcuts'); ?>
+  </main>
+
+  <nav id="bottomNav" class="bottom-nav hidden">
+    <button id="btnPrev" onclick="changePage(-1)">&larr; Previous</button>
+    <div id="navLabel" class="nav-label"></div>
+    <button id="btnNext" class="btn-primary" onclick="changePage(1)">Next &rarr;</button>
+  </nav>
+
+  <div id="loadingOverlay" class="hidden">
+    <div class="loading-card">
+      <div class="loading-row">
+        <div class="spinner"></div>
+        <span id="loadingText">Syncing with Cloud Storage...</span>
+      </div>
+      <button id="btnDismissLoading" class="btn-sm hidden" onclick="setLoading(false)">Dismiss (Taking too long)</button>
+    </div>
+  </div>
+
+  <div id="copyModal" class="hidden" role="dialog" aria-modal="true" aria-labelledby="copyModalTitle" onclick="if (event.target === this) closeCopyModal();">
+    <div class="modal-card">
+      <div class="modal-head">
+        <strong id="copyModalTitle">Copy Text</strong>
+        <button class="btn-sm" onclick="closeCopyModal()" aria-label="Close copy dialog">Close</button>
+      </div>
+      <p id="copyModalHint" class="subtitle" style="margin-bottom:10px;">Tap Select All, then use Copy (or long-press the highlighted text).</p>
+      <textarea id="copyModalText" readonly></textarea>
+      <div class="btn-row" style="justify-content:flex-end;">
+        <button class="btn-sm" onclick="selectAllCopyModal()">Select All</button>
+        <button class="btn-primary btn-sm" onclick="tryCopyFromModal()">Copy</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast">Copied!</div>
+
+  <?!= include('Js_Core'); ?>
+  <?!= include('Js_Validator'); ?>
+  <?!= include('Js_Optimizers'); ?>
+  <?!= include('Js_Viewer3D'); ?>
+  <?!= include('Js_Offcuts'); ?>
+  <?!= include('Js_OffcutReuse'); ?>
+</body>
+</html>

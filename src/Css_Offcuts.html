@@ -1,0 +1,428 @@
+<style>
+  /* Header Offcuts Button & Counter */
+  .btn-offcuts-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn-offcuts-nav.active {
+    background: rgba(56, 189, 248, 0.2);
+    color: #7dd3fc;
+    border-color: rgba(56, 189, 248, 0.65);
+  }
+
+  .nav-count-badge {
+    background: #0b1120;
+    color: #cbd5e1;
+    border: 1px solid var(--border);
+    font-size: 0.72rem;
+    font-weight: 800;
+    padding: 1px 6px;
+    border-radius: 99px;
+    line-height: 1.3;
+  }
+
+  .btn-offcuts-nav.active .nav-count-badge {
+    background: var(--sky);
+    color: #082f49;
+    border-color: var(--sky);
+  }
+
+  /* Offcuts Topbar & Summary */
+  .offcuts-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .offcuts-stats-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+
+  /* Add / Edit Offcut Form */
+  .offcut-form-card {
+    border-color: rgba(245, 158, 11, 0.4);
+  }
+
+  .offcut-form-card.is-editing {
+    border-color: rgba(56, 189, 248, 0.7);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+  }
+
+  .offcut-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px 12px;
+    margin-bottom: 12px;
+  }
+
+  .form-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .form-field.span-2 {
+    grid-column: span 2;
+  }
+
+  .form-field label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+  }
+
+  .form-field input[type="text"],
+  .form-field input[type="number"],
+  .form-field select {
+    width: 100%;
+    font-family: inherit;
+    font-size: 0.88rem;
+    font-weight: 600;
+    background: #0b1120;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    min-height: 38px;
+  }
+
+  .form-field input[type="text"]:focus,
+  .form-field input[type="number"]:focus,
+  .form-field select:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .form-hint {
+    font-size: 0.76rem;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  /* Category Filter Pills */
+  .offcut-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .offcut-cat-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .offcut-search-input {
+    background: #0b1120;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 0.84rem;
+    min-height: 36px;
+    min-width: 190px;
+    flex: 0 1 240px;
+  }
+
+  .offcut-search-input:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* Grouped Inventory Cards */
+  .offcut-group-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+
+  .offcut-group-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .offcut-group-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 1rem;
+    font-weight: 700;
+    color: #fff;
+  }
+
+  .offcut-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .offcut-item {
+    background: #162032;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 11px 13px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .offcut-item.is-editing-row {
+    border-color: var(--sky);
+    background: rgba(56, 189, 248, 0.08);
+  }
+
+  .offcut-item-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1;
+    min-width: 210px;
+  }
+
+  .offcut-item-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .offcut-mat-name {
+    font-weight: 700;
+    color: #fff;
+    font-size: 0.94rem;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .offcut-dims {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: #fde68a;
+  }
+
+  .offcut-dims.sheet-dims {
+    color: #7dd3fc;
+  }
+
+  .offcut-meta {
+    font-size: 0.78rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .offcut-item-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .cat-tag {
+    display: inline-block;
+    font-size: 0.68rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 7px;
+    border-radius: 99px;
+  }
+  .cat-tag.cat-cls {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+  }
+  .cat-tag.cat-batten {
+    background: rgba(168, 85, 247, 0.16);
+    color: #d8b4fe;
+    border: 1px solid rgba(168, 85, 247, 0.45);
+  }
+  .cat-tag.cat-sheet {
+    background: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.45);
+  }
+  .cat-tag.cat-other {
+    background: rgba(148, 163, 184, 0.16);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.45);
+  }
+
+  @media (max-width: 640px) {
+    .form-field.span-2 { grid-column: span 1; }
+    .offcut-search-input { flex: 1 1 100%; min-width: 0; }
+    .offcut-item-actions { width: 100%; justify-content: flex-end; }
+  }
+  /* =========================================================================
+     STAGE 3: SMART OFFCUT REUSE STYLES (1D BARS & 2D SHEETS)
+     ========================================================================= */
+  .filter-count.offcut-active {
+    color: #5eead4;
+    border-color: rgba(20, 184, 166, 0.55);
+    background: rgba(20, 184, 166, 0.14);
+  }
+
+  .offcut-source-badge {
+    display: inline-block;
+    font-size: 0.68rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(20, 184, 166, 0.2);
+    color: #5eead4;
+    border: 1px solid rgba(20, 184, 166, 0.55);
+    vertical-align: middle;
+  }
+
+  .offcut-origin-note {
+    font-size: 0.76rem;
+    font-weight: 500;
+    color: #99f6e4;
+    opacity: 0.85;
+  }
+
+  .bar-row.is-offcut-bar {
+    background: rgba(20, 184, 166, 0.07);
+    border: 1px solid rgba(20, 184, 166, 0.35);
+    border-left: 4px solid #14b8a6;
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+  }
+
+  .bar-row.is-offcut-bar .cut-bar {
+    border-color: rgba(20, 184, 166, 0.6);
+  }
+
+  .sheet-block.is-offcut-sheet {
+    background: rgba(20, 184, 166, 0.06);
+    border-color: rgba(20, 184, 166, 0.45);
+    border-left: 4px solid #14b8a6;
+  }
+
+  .sheet-block.is-offcut-sheet .sheet-svg-wrap {
+    border-color: rgba(20, 184, 166, 0.4);
+  }
+
+  .opt-stat.offcut-used {
+    background: rgba(20, 184, 166, 0.14);
+    border-color: rgba(20, 184, 166, 0.45);
+    color: #99f6e4;
+  }
+  .opt-stat.offcut-used strong {
+    color: #5eead4;
+  }
+
+  .opt-stat.zero-buy {
+    background: rgba(34, 197, 94, 0.16);
+    border-color: rgba(34, 197, 94, 0.55);
+    color: #86efac;
+  }
+  .opt-stat.zero-buy strong {
+    color: #4ade80;
+  }
+  /* =========================================================================
+     STAGE 4: ONE-CLICK OFFCUT CAPTURE & RACK DEDUCTION CONTROLS
+     ========================================================================= */
+  .bar-meta-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .btn-save-offcut {
+    background: rgba(20, 184, 166, 0.16);
+    color: #5eead4;
+    border: 1px solid rgba(20, 184, 166, 0.55);
+  }
+  .btn-save-offcut:hover:not(:disabled) {
+    background: rgba(20, 184, 166, 0.28);
+    border-color: #2dd4bf;
+  }
+  .btn-save-offcut.is-saved,
+  .btn-save-offcut:disabled {
+    background: rgba(34, 197, 94, 0.16);
+    color: #86efac;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    opacity: 0.9;
+    cursor: default;
+  }
+
+  .btn-deduct-offcut {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fde68a;
+    border: 1px solid rgba(245, 158, 11, 0.55);
+  }
+  .btn-deduct-offcut:hover:not(:disabled) {
+    background: rgba(245, 158, 11, 0.28);
+    border-color: #fbbf24;
+  }
+
+  .offcut-deducted-badge {
+    display: inline-block;
+    font-size: 0.68rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 7px;
+    border-radius: 4px;
+    background: rgba(34, 197, 94, 0.18);
+    color: #86efac;
+    border: 1px solid rgba(34, 197, 94, 0.5);
+    vertical-align: middle;
+  }
+
+  .bar-row.is-deducted-bar {
+    background: rgba(34, 197, 94, 0.06);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    border-left: 4px solid #22c55e;
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+  }
+
+  .sheet-block.is-deducted-sheet {
+    background: rgba(34, 197, 94, 0.05);
+    border-color: rgba(34, 197, 94, 0.4);
+    border-left: 4px solid #22c55e;
+  }
+
+  .offcut-origin-tag {
+    display: inline-block;
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: rgba(148, 163, 184, 0.14);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+  }
+</style>

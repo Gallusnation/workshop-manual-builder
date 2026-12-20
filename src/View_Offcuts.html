@@ -1,0 +1,111 @@
+<!-- VIEW 4: OFFCUTS INVENTORY -->
+<section id="viewOffcuts" class="hidden">
+  <div class="offcuts-topbar">
+    <div class="booklet-title-block">
+      <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:4px;">
+        <h1 style="margin-bottom:0;">Offcuts Inventory</h1>
+        <span id="offcutsSyncPill" class="cloud-pill">Synced</span>
+      </div>
+      <div class="subtitle" style="margin-bottom:0;">
+        Track reusable CLS, batten/PSE, and sheet offcuts in your workshop rack. Stored independently from your saved build manuals.
+      </div>
+    </div>
+
+    <div class="booklet-actions">
+      <button id="btnBackToManual" class="btn-sm" onclick="closeOffcutsView()">&larr; Back</button>
+      <button class="btn-sm" onclick="loadOffcutsFromCloud(true)" title="Reload offcuts from Cloud">↻ Sync</button>
+      <button class="btn-sm" onclick="exportOffcutsJson()">Export JSON</button>
+      <button class="btn-sm" onclick="triggerOffcutsImport()">Import JSON</button>
+      <input type="file" id="offcutsImportFile" accept=".json,application/json" class="hidden" onchange="handleOffcutsImportFile(this)" />
+    </div>
+  </div>
+
+  <div id="offcutsStatsRow" class="offcuts-stats-row"></div>
+
+  <!-- Add / Edit Offcut Form -->
+  <div id="offcutFormCard" class="card offcut-form-card">
+    <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+      <h2 id="offcutFormHeading" style="margin-bottom:0;">Add Offcut to Stock</h2>
+      <button id="btnOffcutCancel" class="btn-xs hidden" type="button" onclick="cancelOffcutEdit()">Cancel Edit</button>
+    </div>
+
+    <form id="offcutForm" onsubmit="handleOffcutFormSubmit(event)">
+      <div class="offcut-form-grid">
+        <div class="form-field">
+          <label for="offcutCategory">Timber Type</label>
+          <select id="offcutCategory" onchange="handleOffcutCategoryChange()">
+            <option value="cls">CLS Timber</option>
+            <option value="batten">Battens &amp; PSE</option>
+            <option value="sheet">Sheet Goods</option>
+            <option value="other">Other / Worktop</option>
+          </select>
+        </div>
+
+        <div class="form-field span-2">
+          <label for="offcutPreset">Standard Stock Profile</label>
+          <select id="offcutPreset" onchange="handleOffcutPresetChange()"></select>
+        </div>
+
+        <div id="offcutCustomMatField" class="form-field span-2 hidden">
+          <label for="offcutMaterialName">Custom Material Name</label>
+          <input type="text" id="offcutMaterialName" placeholder="e.g. 47x100mm C24 Timber" maxlength="80" />
+        </div>
+
+        <div class="form-field">
+          <label id="offcutLengthLabel" for="offcutLength">Length (mm)</label>
+          <input type="number" id="offcutLength" min="10" max="6000" step="1" required placeholder="e.g. 850" />
+        </div>
+
+        <div class="form-field">
+          <label id="offcutWidthLabel" for="offcutWidth">Width (mm)</label>
+          <input type="number" id="offcutWidth" min="5" max="3000" step="1" required placeholder="e.g. 89" />
+        </div>
+
+        <div class="form-field">
+          <label for="offcutThickness">Thickness (mm)</label>
+          <input type="number" id="offcutThickness" min="1" max="300" step="0.5" required placeholder="e.g. 38" />
+        </div>
+
+        <div class="form-field">
+          <label for="offcutQty">Qty</label>
+          <input type="number" id="offcutQty" min="1" max="99" step="1" value="1" required />
+        </div>
+
+        <div class="form-field span-2">
+          <label for="offcutNote">Note / Origin (Optional)</label>
+          <input type="text" id="offcutNote" placeholder="e.g. Comms cupboard stud offcut, top rack" maxlength="120" />
+        </div>
+      </div>
+
+      <div class="btn-row" style="justify-content:space-between;">
+        <span id="offcutDimHint" class="form-hint">Enter the usable length in mm (profile width &times; thickness auto-fills from preset).</span>
+        <div class="btn-row">
+          <button id="btnOffcutReset" class="btn-sm" type="button" onclick="resetOffcutForm()">Clear</button>
+          <button id="btnOffcutSubmit" class="btn-primary btn-sm" type="submit">+ Add Offcut</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- Filter & Search Bar -->
+  <div class="offcut-filter-bar">
+    <div id="offcutCatPills" class="offcut-cat-pills">
+      <button type="button" class="pill active" data-cat="all" onclick="setOffcutFilter('all')">All</button>
+      <button type="button" class="pill" data-cat="cls" onclick="setOffcutFilter('cls')">CLS</button>
+      <button type="button" class="pill" data-cat="batten" onclick="setOffcutFilter('batten')">Battens &amp; PSE</button>
+      <button type="button" class="pill" data-cat="sheet" onclick="setOffcutFilter('sheet')">Sheet Goods</button>
+      <button type="button" class="pill" data-cat="other" onclick="setOffcutFilter('other')">Other</button>
+    </div>
+
+    <input
+      type="text"
+      id="offcutSearchInput"
+      class="offcut-search-input"
+      placeholder="Filter by material or note..."
+      oninput="setOffcutSearch(this.value)"
+    />
+  </div>
+
+  <!-- Grouped Offcuts List -->
+  <div id="offcutsListContainer"></div>
+</section>

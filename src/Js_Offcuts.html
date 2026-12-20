@@ -1,0 +1,696 @@
+<script>
+  // =========================================================================
+  // OFFCUTS INVENTORY MODULE (STANDALONE CRUD + ISOLATED CLOUD SYNC)
+  // =========================================================================
+  const OFFCUTS_LOCAL_KEY = 'wm_offcuts_inventory_v1';
+
+  const OFFCUT_CATEGORIES = [
+    { key: 'cls',    label: 'CLS Timber',     tagClass: 'cat-cls',    defaultType: 'linear' },
+    { key: 'batten', label: 'Battens & PSE',  tagClass: 'cat-batten', defaultType: 'linear' },
+    { key: 'sheet',  label: 'Sheet Goods',    tagClass: 'cat-sheet',  defaultType: 'sheet'  },
+    { key: 'other',  label: 'Other / Worktop',tagClass: 'cat-other',  defaultType: 'linear' }
+  ];
+
+  const OFFCUT_PRESETS = {
+    cls: [
+      { id: 'cls_38x89', label: '38x89mm CLS (Standard)', material: '38x89mm CLS', width: 89, thickness: 38, type: 'linear' },
+      { id: 'cls_38x63', label: '38x63mm CLS', material: '38x63mm CLS', width: 63, thickness: 38, type: 'linear' },
+      { id: 'cls_38x43', label: '38x43mm CLS Batten (Ripped CLS)', material: '38x43mm CLS Batten', width: 43, thickness: 38, type: 'linear' },
+      { id: 'custom',    label: 'Custom CLS profile...', custom: true, type: 'linear' }
+    ],
+    batten: [
+      { id: 'bat_25x50', label: '25x50mm Treated Batten', material: '25x50mm Treated Batten', width: 50, thickness: 25, type: 'linear' },
+      { id: 'pse_18x44', label: '18x44mm PSE Whitewood', material: '18x44mm PSE Whitewood', width: 44, thickness: 18, type: 'linear' },
+      { id: 'pse_18x69', label: '18x69mm PSE Whitewood', material: '18x69mm PSE Whitewood', width: 69, thickness: 18, type: 'linear' },
+      { id: 'bat_25x38', label: '25x38mm Roof Batten', material: '25x38mm Roof Batten', width: 38, thickness: 25, type: 'linear' },
+      { id: 'stop_12x15', label: '12x15mm Timber Stop', material: '12x15mm Timber Stop', width: 15, thickness: 12, type: 'linear' },
+      { id: 'custom',    label: 'Custom Batten / PSE...', custom: true, type: 'linear' }
+    ],
+    sheet: [
+      { id: 'ply_18', label: '18mm Birch Ply', material: '18mm Birch Ply', width: null, thickness: 18, type: 'sheet' },
+      { id: 'ply_12', label: '12mm Birch Ply', material: '12mm Birch Ply', width: null, thickness: 12, type: 'sheet' },
+      { id: 'ply_9',  label: '9mm Birch Ply', material: '9mm Birch Ply', width: null, thickness: 9, type: 'sheet' },
+      { id: 'sply_18', label: '18mm Structural Ply', material: '18mm Structural Ply', width: null, thickness: 18, type: 'sheet' },
+      { id: 'mdf_18', label: '18mm MDF', material: '18mm MDF', width: null, thickness: 18, type: 'sheet' },
+      { id: 'mdf_12', label: '12mm MDF', material: '12mm MDF', width: null, thickness: 12, type: 'sheet' },
+      { id: 'osb_18', label: '18mm OSB3', material: '18mm OSB3', width: null, thickness: 18, type: 'sheet' },
+      { id: 'custom', label: 'Custom Sheet Material...', custom: true, type: 'sheet' }
+    ],
+    other: [
+      { id: 'oak_40', label: '40mm Solid Oak Worktop', material: '40mm Solid Oak', width: 620, thickness: 40, type: 'linear' },
+      { id: 'oak_27', label: '27mm Solid Oak Worktop', material: '27mm Solid Oak', width: 620, thickness: 27, type: 'linear' },
+      { id: 'tg_8',   label: '8mm T&G Cladding', material: '8mm T&G Cladding', width: 94, thickness: 8, type: 'linear' },
+      { id: 'custom', label: 'Custom Material...', custom: true, type: 'linear' }
+    ]
+  };
+
+  let offcutsInventory = [];
+  let offcutsUpdatedAt = null;
+  let offcutsFilterCat = 'all';
+  let offcutsSearchTerm = '';
+  let editingOffcutId = null;
+  let offcutsSaveTimer = null;
+  let offcutsSyncState = 'idle'; // idle | saving | synced | error | local
+  let viewBeforeOffcuts = 'loader';
+
+  window.addEventListener('DOMContentLoaded', () => {
+    initOffcutsModule();
+  });
+
+  function initOffcutsModule() {
+    hydrateOffcutsLocal();
+    populateOffcutPresets('cls');
+    updateOffcutsNavBadge();
+    renderOffcutsView();
+
+    if (HAS_GAS) {
+      loadOffcutsFromCloud(false);
+    } else {
+      setOffcutsSyncPill('local', 'Local Preview');
+    }
+  }
+
+  // =========================================================================
+  // 1. LOCAL CACHE & ISOLATED CLOUD SYNC
+  // =========================================================================
+  function inferOffcutCategory(material, type) {
+    if (type === 'sheet') return 'sheet';
+    const m = String(material || '').toLowerCase();
+    if (/\bcls\b/.test(m)) return 'cls';
+    if (/\b(batten|pse|par|planed|timber\s*stop|door\s*stop|stop\s*bead|stripwood|moulding)\b/.test(m)) return 'batten';
+    if (/\b(ply|plywood|mdf|osb|chipboard|melamine|hardboard)\b/.test(m)) return 'sheet';
+    return 'other';
+  }
+
+  function sanitizeOffcutItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const type = (raw.type === 'sheet' || raw.category === 'sheet') ? 'sheet' : 'linear';
+    const material = String(raw.material || '').trim().slice(0, 80);
+    const cat = OFFCUT_CATEGORIES.some(c => c.key === raw.category)
+      ? raw.category
+      : inferOffcutCategory(material, type);
+    const length = Number(raw.length);
+    const width = Number(raw.width);
+    const thickness = Number(raw.thickness);
+    const qty = Math.max(1, Math.min(99, Math.round(Number(raw.qty) || 1)));
+
+    if (!material || !(length > 0) || !(width > 0) || !(thickness > 0)) return null;
+
+    // For sheets, keep length >= width for tidy display
+    const normLen = type === 'sheet' ? Math.max(length, width) : length;
+    const normWid = type === 'sheet' ? Math.min(length, width) : width;
+
+    const item = {
+      id: String(raw.id || makeOffcutId()),
+      category: cat,
+      type,
+      material,
+      length: Math.round(normLen * 10) / 10,
+      width: Math.round(normWid * 10) / 10,
+      thickness: Math.round(thickness * 10) / 10,
+      qty,
+      note: String(raw.note || '').trim().slice(0, 120),
+      updatedAt: raw.updatedAt || new Date().toISOString()
+    };
+
+    if (raw.sourceProjectId) {
+      item.sourceProjectId = String(raw.sourceProjectId).trim().slice(0, 120);
+    }
+    if (raw.sourceCutKey) {
+      item.sourceCutKey = String(raw.sourceCutKey).trim().slice(0, 160);
+    }
+
+    return item;
+  }
+
+  function makeOffcutId() {
+    return 'oc_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function hydrateOffcutsLocal() {
+    try {
+      const raw = window.localStorage.getItem(OFFCUTS_LOCAL_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.items)) {
+        offcutsInventory = parsed.items.map(sanitizeOffcutItem).filter(Boolean);
+        offcutsUpdatedAt = parsed.updatedAt || null;
+      }
+    } catch (e) {}
+  }
+
+  function persistOffcutsLocal() {
+    try {
+      window.localStorage.setItem(OFFCUTS_LOCAL_KEY, JSON.stringify({
+        items: offcutsInventory,
+        updatedAt: offcutsUpdatedAt
+      }));
+    } catch (e) {}
+  }
+
+  function setOffcutsSyncPill(state, text) {
+    offcutsSyncState = state;
+    const pill = document.getElementById('offcutsSyncPill');
+    if (!pill) return;
+    pill.textContent = text;
+    pill.className = (state === 'synced') ? 'cloud-pill' : 'cloud-pill unsaved';
+  }
+
+  function loadOffcutsFromCloud(showFeedback) {
+    if (!HAS_GAS) {
+      if (showFeedback) showToast('Deploy in Apps Script to sync offcuts', true);
+      return;
+    }
+
+    if (showFeedback) setOffcutsSyncPill('saving', 'Syncing...');
+
+    google.script.run
+      .withSuccessHandler(res => {
+        if (res && Array.isArray(res.items)) {
+          const cloudMs = res.updatedAt ? Date.parse(res.updatedAt) : 0;
+          const localMs = offcutsUpdatedAt ? Date.parse(offcutsUpdatedAt) : 0;
+
+          if (showFeedback || !offcutsUpdatedAt || cloudMs >= localMs) {
+            offcutsInventory = res.items.map(sanitizeOffcutItem).filter(Boolean);
+            offcutsUpdatedAt = res.updatedAt || null;
+            persistOffcutsLocal();
+          }
+        }
+        if (res && res.storage) updateStorageBadge(res.storage);
+        const dateStr = formatShortDate(offcutsUpdatedAt);
+        setOffcutsSyncPill('synced', dateStr ? `Synced • ${dateStr}` : 'Synced in Cloud');
+        updateOffcutsNavBadge();
+        renderOffcutsView();
+        if (showFeedback) {
+          const total = getTotalOffcutPieces();
+          showToast(`Offcuts synced (${total} piece${total === 1 ? '' : 's'})`);
+        }
+      })
+      .withFailureHandler(err => {
+        setOffcutsSyncPill('error', 'Sync Failed (Local Saved)');
+        if (showFeedback) {
+          showToast('Offcuts sync failed: ' + (err && err.message ? err.message : err), true);
+        }
+      })
+      .getOffcutsInventory();
+  }
+
+  function scheduleOffcutsCloudSave() {
+    offcutsUpdatedAt = new Date().toISOString();
+    persistOffcutsLocal();
+    updateOffcutsNavBadge();
+    renderOffcutsView();
+
+    if (!HAS_GAS) {
+      setOffcutsSyncPill('local', 'Saved Locally');
+      return;
+    }
+
+    setOffcutsSyncPill('saving', 'Saving...');
+    clearTimeout(offcutsSaveTimer);
+    offcutsSaveTimer = setTimeout(() => {
+      const payload = JSON.stringify({
+        version: 1,
+        updatedAt: offcutsUpdatedAt,
+        items: offcutsInventory
+      });
+
+      google.script.run
+        .withSuccessHandler(res => {
+          if (res && res.updatedAt) {
+            offcutsUpdatedAt = res.updatedAt;
+            persistOffcutsLocal();
+          }
+          if (res && res.storage) updateStorageBadge(res.storage);
+          const dateStr = formatShortDate(offcutsUpdatedAt);
+          setOffcutsSyncPill('synced', dateStr ? `Synced • ${dateStr}` : 'Synced in Cloud');
+        })
+        .withFailureHandler(err => {
+          setOffcutsSyncPill('error', 'Sync Failed (Local Saved)');
+          showToast('Offcuts cloud save failed: ' + (err && err.message ? err.message : err), true);
+        })
+        .saveOffcutsInventory(payload);
+    }, 450);
+  }
+
+  // =========================================================================
+  // 2. NAVIGATION
+  // =========================================================================
+  function openOffcutsView() {
+    const viewOffcutsEl = document.getElementById('viewOffcuts');
+    if (viewOffcutsEl && !viewOffcutsEl.classList.contains('hidden')) {
+      closeOffcutsView();
+      return;
+    }
+
+    if (!document.getElementById('viewBooklet').classList.contains('hidden')) {
+      viewBeforeOffcuts = 'booklet';
+    } else if (!document.getElementById('viewErrors').classList.contains('hidden')) {
+      viewBeforeOffcuts = 'errors';
+    } else {
+      viewBeforeOffcuts = 'loader';
+    }
+
+    const backBtn = document.getElementById('btnBackToManual');
+    if (backBtn) {
+      backBtn.textContent = (viewBeforeOffcuts === 'booklet' && currentBlueprint)
+        ? '← Back to Manual'
+        : '← Back';
+    }
+
+    showView('offcuts');
+    renderOffcutsView();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function closeOffcutsView() {
+    if (viewBeforeOffcuts === 'booklet' && currentBlueprint) {
+      showView('booklet');
+    } else if (viewBeforeOffcuts === 'errors' && currentErrors.length) {
+      showView('errors');
+    } else {
+      showView('loader');
+    }
+  }
+
+  function getTotalOffcutPieces() {
+    return offcutsInventory.reduce((sum, item) => sum + (item.qty || 1), 0);
+  }
+
+  function updateOffcutsNavBadge() {
+    const badge = document.getElementById('offcutsNavCount');
+    if (badge) badge.textContent = String(getTotalOffcutPieces());
+  }
+
+  // =========================================================================
+  // 3. FORM HANDLING (PRESETS, ADD, EDIT)
+  // =========================================================================
+  function populateOffcutPresets(category, selectedPresetId) {
+    const sel = document.getElementById('offcutPreset');
+    if (!sel) return;
+    const list = OFFCUT_PRESETS[category] || OFFCUT_PRESETS.other;
+    sel.innerHTML = list.map(p =>
+      `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`
+    ).join('');
+
+    if (selectedPresetId && list.some(p => p.id === selectedPresetId)) {
+      sel.value = selectedPresetId;
+    } else {
+      sel.value = list[0].id;
+    }
+    applyPresetToFields(false);
+  }
+
+  function handleOffcutCategoryChange() {
+    const cat = document.getElementById('offcutCategory').value;
+    populateOffcutPresets(cat);
+  }
+
+  function handleOffcutPresetChange() {
+    applyPresetToFields(true);
+  }
+
+  function applyPresetToFields(focusLength) {
+    const cat = document.getElementById('offcutCategory').value;
+    const presetId = document.getElementById('offcutPreset').value;
+    const list = OFFCUT_PRESETS[cat] || OFFCUT_PRESETS.other;
+    const preset = list.find(p => p.id === presetId) || list[0];
+    const isSheet = cat === 'sheet' || preset.type === 'sheet';
+
+    document.getElementById('offcutCustomMatField').classList.toggle('hidden', !preset.custom);
+    document.getElementById('offcutLengthLabel').textContent = isSheet ? 'Long Side (mm)' : 'Length (mm)';
+    document.getElementById('offcutWidthLabel').textContent = isSheet ? 'Short Side (mm)' : 'Width (mm)';
+    document.getElementById('offcutDimHint').textContent = isSheet
+      ? 'Enter usable rectangular dimensions (Long Side × Short Side × Thickness in mm).'
+      : 'Enter usable length in mm (profile width × thickness auto-fills from preset).';
+
+    const wInput = document.getElementById('offcutWidth');
+    const tInput = document.getElementById('offcutThickness');
+
+    if (!preset.custom) {
+      if (preset.width !== null && preset.width !== undefined) {
+        wInput.value = preset.width;
+      } else if (isSheet && !editingOffcutId) {
+        wInput.value = '';
+        wInput.placeholder = 'e.g. 470';
+      }
+      if (preset.thickness !== null && preset.thickness !== undefined) {
+        tInput.value = preset.thickness;
+      }
+    } else if (!editingOffcutId) {
+      wInput.placeholder = isSheet ? 'e.g. 470' : 'e.g. 89';
+      tInput.placeholder = isSheet ? 'e.g. 18' : 'e.g. 38';
+    }
+
+    if (focusLength) {
+      const lenInput = document.getElementById('offcutLength');
+      if (lenInput) lenInput.focus();
+    }
+  }
+
+  function handleOffcutFormSubmit(event) {
+    event.preventDefault();
+
+    const cat = document.getElementById('offcutCategory').value;
+    const presetId = document.getElementById('offcutPreset').value;
+    const list = OFFCUT_PRESETS[cat] || OFFCUT_PRESETS.other;
+    const preset = list.find(p => p.id === presetId) || list[0];
+
+    const material = preset.custom
+      ? document.getElementById('offcutMaterialName').value.trim()
+      : preset.material;
+
+    const length = parseFloat(document.getElementById('offcutLength').value);
+    const width = parseFloat(document.getElementById('offcutWidth').value);
+    const thickness = parseFloat(document.getElementById('offcutThickness').value);
+    const qty = parseInt(document.getElementById('offcutQty').value, 10) || 1;
+    const note = document.getElementById('offcutNote').value.trim();
+
+    if (!material) {
+      showToast('Enter a custom material name', true);
+      document.getElementById('offcutMaterialName').focus();
+      return;
+    }
+    if (!(length > 0) || !(width > 0) || !(thickness > 0)) {
+      showToast('Enter valid positive dimensions in mm', true);
+      return;
+    }
+
+    const existingItem = editingOffcutId
+      ? offcutsInventory.find(x => x.id === editingOffcutId)
+      : null;
+
+    const item = sanitizeOffcutItem({
+      id: editingOffcutId || makeOffcutId(),
+      category: cat,
+      type: (cat === 'sheet' || preset.type === 'sheet') ? 'sheet' : 'linear',
+      material,
+      length,
+      width,
+      thickness,
+      qty,
+      note,
+      sourceProjectId: existingItem ? existingItem.sourceProjectId : undefined,
+      sourceCutKey: existingItem ? existingItem.sourceCutKey : undefined,
+      updatedAt: new Date().toISOString()
+    });
+
+    if (!item) {
+      showToast('Could not save offcut — check inputs', true);
+      return;
+    }
+
+    if (editingOffcutId) {
+      const idx = offcutsInventory.findIndex(x => x.id === editingOffcutId);
+      if (idx !== -1) offcutsInventory[idx] = item;
+      else offcutsInventory.unshift(item);
+      cancelOffcutEdit(true);
+      showToast('Offcut updated');
+    } else {
+      offcutsInventory.unshift(item);
+      document.getElementById('offcutLength').value = '';
+      if (item.type === 'sheet') document.getElementById('offcutWidth').value = '';
+      document.getElementById('offcutQty').value = '1';
+      document.getElementById('offcutNote').value = '';
+      showToast('Offcut added to stock');
+    }
+
+    scheduleOffcutsCloudSave();
+  }
+
+  function startEditOffcut(btnEl) {
+    const id = btnEl.getAttribute('data-offcut-id');
+    const item = offcutsInventory.find(x => x.id === id);
+    if (!item) return;
+
+    editingOffcutId = item.id;
+    document.getElementById('offcutCategory').value = item.category;
+
+    const list = OFFCUT_PRESETS[item.category] || OFFCUT_PRESETS.other;
+    const matchedPreset = list.find(p => !p.custom && p.material.toLowerCase() === item.material.toLowerCase());
+    populateOffcutPresets(item.category, matchedPreset ? matchedPreset.id : 'custom');
+
+    if (!matchedPreset) {
+      document.getElementById('offcutMaterialName').value = item.material;
+    }
+
+    document.getElementById('offcutLength').value = item.length;
+    document.getElementById('offcutWidth').value = item.width;
+    document.getElementById('offcutThickness').value = item.thickness;
+    document.getElementById('offcutQty').value = item.qty;
+    document.getElementById('offcutNote').value = item.note || '';
+
+    document.getElementById('offcutFormCard').classList.add('is-editing');
+    document.getElementById('offcutFormHeading').textContent = `Edit Offcut: ${item.material}`;
+    document.getElementById('btnOffcutSubmit').textContent = 'Save Changes';
+    document.getElementById('btnOffcutCancel').classList.remove('hidden');
+
+    renderOffcutsView();
+    document.getElementById('offcutFormCard').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    const lenEl = document.getElementById('offcutLength');
+    if (lenEl) {
+      lenEl.focus();
+      lenEl.select();
+    }
+  }
+
+  function cancelOffcutEdit(skipRender) {
+    editingOffcutId = null;
+    document.getElementById('offcutFormCard').classList.remove('is-editing');
+    document.getElementById('offcutFormHeading').textContent = 'Add Offcut to Stock';
+    document.getElementById('btnOffcutSubmit').textContent = '+ Add Offcut';
+    document.getElementById('btnOffcutCancel').classList.add('hidden');
+    resetOffcutForm();
+    if (!skipRender) renderOffcutsView();
+  }
+
+  function resetOffcutForm() {
+    document.getElementById('offcutLength').value = '';
+    document.getElementById('offcutQty').value = '1';
+    document.getElementById('offcutNote').value = '';
+    document.getElementById('offcutMaterialName').value = '';
+    applyPresetToFields(false);
+  }
+
+  function adjustOffcutQty(btnEl) {
+    const id = btnEl.getAttribute('data-offcut-id');
+    const delta = parseInt(btnEl.getAttribute('data-delta'), 10) || 0;
+    const item = offcutsInventory.find(x => x.id === id);
+    if (!item) return;
+
+    const nextQty = item.qty + delta;
+    if (nextQty < 1 || nextQty > 99) return;
+    item.qty = nextQty;
+    item.updatedAt = new Date().toISOString();
+    scheduleOffcutsCloudSave();
+  }
+
+  function deleteOffcutItem(btnEl) {
+    const id = btnEl.getAttribute('data-offcut-id');
+    const item = offcutsInventory.find(x => x.id === id);
+    if (!item) return;
+
+    const dims = item.type === 'sheet'
+      ? `${formatMm(item.length)}×${formatMm(item.width)}×${formatMm(item.thickness)}mm`
+      : `${formatMm(item.length)}mm`;
+
+    if (!confirm(`Delete "${item.material} (${dims})"?`)) return;
+
+    offcutsInventory = offcutsInventory.filter(x => x.id !== id);
+    if (editingOffcutId === id) cancelOffcutEdit(true);
+    scheduleOffcutsCloudSave();
+    showToast('Offcut removed');
+  }
+
+  // =========================================================================
+  // 4. FILTERING & RENDERING
+  // =========================================================================
+  function setOffcutFilter(cat) {
+    offcutsFilterCat = cat;
+    document.querySelectorAll('#offcutCatPills .pill').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-cat') === cat);
+    });
+    renderOffcutsView();
+  }
+
+  function setOffcutSearch(val) {
+    offcutsSearchTerm = String(val || '').trim().toLowerCase();
+    renderOffcutsView();
+  }
+
+  function renderOffcutsView() {
+    const statsEl = document.getElementById('offcutsStatsRow');
+    const listEl = document.getElementById('offcutsListContainer');
+    if (!statsEl || !listEl) return;
+
+    const totalPieces = getTotalOffcutPieces();
+    const totalLinearM = offcutsInventory
+      .filter(i => i.type === 'linear')
+      .reduce((sum, i) => sum + (i.length * i.qty) / 1000, 0);
+    const totalSheetM2 = offcutsInventory
+      .filter(i => i.type === 'sheet')
+      .reduce((sum, i) => sum + (i.length * i.width * i.qty) / 1000000, 0);
+
+    statsEl.innerHTML = `
+      <div class="opt-stat">Total pieces: <strong>${totalPieces}</strong></div>
+      <div class="opt-stat">Linear timber: <strong>${totalLinearM.toFixed(2)} m</strong></div>
+      <div class="opt-stat sheet-buy">Sheet area: <strong>${totalSheetM2.toFixed(2)} m&sup2;</strong></div>
+    `;
+
+    const filtered = offcutsInventory.filter(item => {
+      if (offcutsFilterCat !== 'all' && item.category !== offcutsFilterCat) return false;
+      if (offcutsSearchTerm) {
+        const hay = `${item.material} ${item.note} ${item.length} ${item.width} ${item.thickness}`.toLowerCase();
+        if (!hay.includes(offcutsSearchTerm)) return false;
+      }
+      return true;
+    });
+
+    if (offcutsInventory.length === 0) {
+      listEl.innerHTML = `
+        <div class="card">
+          <div class="empty-state">
+            No offcuts logged yet. Use the form above to record leftover CLS, battens/PSE, or sheet offcuts in your workshop.
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `
+        <div class="card">
+          <div class="empty-state">No offcuts match the current filter.</div>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = OFFCUT_CATEGORIES.map(catMeta => {
+      const catItems = filtered
+        .filter(i => i.category === catMeta.key)
+        .sort((a, b) => a.material.localeCompare(b.material) || b.length - a.length || b.width - a.width);
+
+      if (!catItems.length) return '';
+
+      const pieceCount = catItems.reduce((s, i) => s + i.qty, 0);
+
+      const rowsHtml = catItems.map(item => {
+        const isSheet = item.type === 'sheet';
+        const dimStr = isSheet
+          ? `${formatMm(item.length)} × ${formatMm(item.width)} × ${formatMm(item.thickness)}mm`
+          : `${formatMm(item.length)}mm  (${formatMm(item.width)}×${formatMm(item.thickness)}mm)`;
+        const isEditingRow = editingOffcutId === item.id;
+        const badgeClass = isSheet ? 'qty-badge qty-sheet' : 'qty-badge';
+        const noteParts = [];
+        if (item.note) noteParts.push(escapeHtml(item.note));
+        if (item.updatedAt) {
+          const dStr = formatShortDate(item.updatedAt);
+          if (dStr) noteParts.push(`Updated ${dStr}`);
+        }
+
+        return `
+          <div class="offcut-item ${isEditingRow ? 'is-editing-row' : ''}">
+            <div class="offcut-item-main">
+              <div class="offcut-item-top">
+                <span class="${badgeClass}">${item.qty}&times;</span>
+                <span class="offcut-mat-name">${escapeHtml(item.material)}</span>
+                <span class="offcut-dims ${isSheet ? 'sheet-dims' : ''}">${dimStr}</span>
+              </div>
+              ${noteParts.length ? `<div class="offcut-meta">${noteParts.join(' &middot; ')}</div>` : ''}
+            </div>
+
+            <div class="offcut-item-actions">
+              <button type="button" class="btn-xs" ${item.qty <= 1 ? 'disabled' : ''} data-offcut-id="${escapeHtml(item.id)}" data-delta="-1" onclick="adjustOffcutQty(this)" title="Decrease quantity">&minus;</button>
+              <button type="button" class="btn-xs" ${item.qty >= 99 ? 'disabled' : ''} data-offcut-id="${escapeHtml(item.id)}" data-delta="1" onclick="adjustOffcutQty(this)" title="Increase quantity">+</button>
+              <button type="button" class="btn-xs" data-offcut-id="${escapeHtml(item.id)}" onclick="startEditOffcut(this)">Edit</button>
+              <button type="button" class="btn-danger btn-xs" data-offcut-id="${escapeHtml(item.id)}" onclick="deleteOffcutItem(this)">Delete</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      return `
+        <div class="offcut-group-card">
+          <div class="offcut-group-header">
+            <div class="offcut-group-title">
+              <span>${escapeHtml(catMeta.label)}</span>
+              <span class="cat-tag ${catMeta.tagClass}">${pieceCount} piece${pieceCount === 1 ? '' : 's'}</span>
+            </div>
+          </div>
+          <div class="offcut-list">${rowsHtml}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  // =========================================================================
+  // 5. JSON BACKUP EXPORT & IMPORT
+  // =========================================================================
+  function exportOffcutsJson() {
+    const payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      items: offcutsInventory
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'workshop_offcuts_backup.json';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast('Offcuts JSON backup downloaded');
+  }
+
+  function triggerOffcutsImport() {
+    const inp = document.getElementById('offcutsImportFile');
+    if (inp) {
+      inp.value = '';
+      inp.click();
+    }
+  }
+
+  function handleOffcutsImportFile(inputEl) {
+    const file = inputEl.files && inputEl.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || ''));
+        const rawItems = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
+        if (!rawItems) throw new Error('Expected a JSON array or { "items": [...] } backup.');
+
+        const validItems = rawItems.map(sanitizeOffcutItem).filter(Boolean);
+        if (!validItems.length) throw new Error('No valid offcut entries found in file.');
+
+        if (offcutsInventory.length > 0) {
+          const replaceAll = confirm(
+            `Found ${validItems.length} offcut entries.\n\nPress OK to REPLACE your current ${offcutsInventory.length} entries, or Cancel to MERGE them into existing stock.`
+          );
+          if (replaceAll) {
+            offcutsInventory = validItems;
+          } else {
+            const existingIds = new Set(offcutsInventory.map(x => x.id));
+            validItems.forEach(item => {
+              if (existingIds.has(item.id)) item.id = makeOffcutId();
+              offcutsInventory.unshift(item);
+            });
+          }
+        } else {
+          offcutsInventory = validItems;
+        }
+
+        cancelOffcutEdit(true);
+        scheduleOffcutsCloudSave();
+        showToast(`Imported ${validItems.length} offcut entr${validItems.length === 1 ? 'y' : 'ies'}`);
+      } catch (err) {
+        showToast('Import failed: ' + (err && err.message ? err.message : err), true);
+      }
+    };
+    reader.readAsText(file);
+  }
+</script>

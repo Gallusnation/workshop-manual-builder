@@ -1,0 +1,205 @@
+<!-- VIEW 1: JSON LOADER -->
+<section id="viewLoader">
+  <div class="card">
+    <h1>Paste Blueprint JSON</h1>
+    <p class="subtitle">
+      Paste the structured woodworking JSON output from Gemini, or pick an existing build from the dropdown above. Validates spans, worktop overhangs, collisions, and wall-mounted anchors.
+    </p>
+
+    <textarea id="jsonInput" placeholder='{ "project": { "title": "My Project", ... } }'></textarea>
+
+    <div class="btn-row">
+      <button class="btn-primary" onclick="processBlueprint(false)">Validate &amp; Build Manual</button>
+      <button onclick="loadDemo('valid')">Workbench Demo</button>
+      <button onclick="loadDemo('wall')">Wall Cabinet Demo</button>
+      <button onclick="loadDemo('buggy')">Buggy Brace Demo</button>
+      <button onclick="copyGeminiPrompt()">Copy Gemini Prompt</button>
+    </div>
+  </div>
+</section>
+
+<!-- VIEW 2: VALIDATION ERRORS -->
+<section id="viewErrors" class="hidden">
+  <div class="error-banner">
+    <h1>Design Validation Failed</h1>
+    <p id="errorSummary" class="subtitle" style="color:#fecaca; margin-bottom:12px;"></p>
+    <div class="btn-row">
+      <button class="btn-primary" onclick="copyErrorReport()">Copy Error Report for Gemini</button>
+      <button onclick="openLoader(false)">Edit JSON</button>
+    </div>
+  </div>
+  <div id="errorList"></div>
+</section>
+
+<!-- VIEW 3: LEGO INSTRUCTION BOOKLET -->
+<section id="viewBooklet" class="hidden">
+  <div class="booklet-topbar">
+    <div class="booklet-title-block">
+      <div style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:4px;">
+        <h1 id="projectTitle" style="margin-bottom:0;"></h1>
+        <span id="cloudStatusPill" class="cloud-pill unsaved">Unsaved Draft</span>
+      </div>
+      <div id="projectMeta" class="subtitle" style="margin-bottom:0;"></div>
+    </div>
+
+    <div class="booklet-actions">
+      <button id="btnSavePrimary" class="btn-primary btn-sm" onclick="saveCurrentProject(false)">Save to Cloud</button>
+      <button id="btnSaveAsNew" class="btn-sm hidden" onclick="saveCurrentProject(true)">Save as Copy</button>
+      <button id="btnEditJson" class="btn-sm" onclick="openLoader(false)">Edit JSON</button>
+      <button id="btnExportJson" class="btn-sm" onclick="exportCurrentJson()">Export JSON</button>
+      <button id="btnDeleteProject" class="btn-danger btn-sm hidden" onclick="deleteCurrentProject()">Delete</button>
+    </div>
+  </div>
+
+  <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+  <div id="pagePills" class="page-pills"></div>
+
+  <!-- Page: Cutting Lists (Sheet Goods 2D + Linear Timber 1D) -->
+  <div id="pageCuttingList" class="hidden">
+<!-- Shared Global Cut Controls -->
+    <div class="cut-controls-card">
+      <div class="cut-controls-row">
+        <div class="filter-cluster">
+          <label class="filter-toggle">
+            <input id="chkHidePreExisting" type="checkbox" checked onchange="toggleHidePreExisting(this.checked)" />
+            <span>Hide pre-existing parts</span>
+          </label>
+          <span id="preExistingCountBadge" class="filter-count">0 pre-existing flagged</span>
+        </div>
+        <div class="opt-global-controls">
+          <label class="opt-field">
+            Kerf (mm)
+            <input id="optKerfInput" type="number" min="0" max="10" step="0.5" value="3" onchange="updateOptimizerSettings()" />
+          </label>
+          <label class="opt-field">
+            Trim (mm)
+            <input id="optTrimInput" type="number" min="0" max="100" step="5" value="0" onchange="updateOptimizerSettings()" />
+          </label>
+          <button class="btn-primary btn-sm" onclick="copyShoppingList()">Copy Shopping List</button>
+        </div>
+      </div>
+
+      <div class="cut-controls-row" style="padding-top:8px; border-top:1px dashed var(--border);">
+        <div class="filter-cluster">
+          <label class="filter-toggle">
+            <input id="chkUseWorkshopOffcuts" type="checkbox" onchange="toggleUseWorkshopOffcuts(this.checked)" />
+            <span>Use Workshop Offcuts</span>
+          </label>
+          <span id="offcutReuseBadge" class="filter-count">0 matching offcuts in rack</span>
+        </div>
+        <div class="filter-cluster">
+          <button type="button" class="btn-xs" onclick="openOffcutsView()">Manage Rack</button>
+        </div>
+      </div>
+
+      <div class="cut-controls-row" style="padding-top:8px; border-top:1px dashed var(--border);">
+        <div class="filter-cluster">
+          <span id="cutProgressBadge" class="filter-count cut-progress-pill">Cut: 0 / 0 pieces</span>
+          <span style="font-size:0.78rem; color:var(--muted);">Tick pieces below as you cut them (auto-saved on this device).</span>
+        </div>
+        <div class="filter-cluster">
+          <button id="btnSyncCuts" class="btn-success btn-xs hidden" onclick="syncCutProgressToCloud()">Sync Cuts to Cloud</button>
+          <button id="btnResetCuts" class="btn-danger btn-xs hidden" onclick="resetAllCuts()">Reset Cuts</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="preExistingExcludedNote"></div>
+
+    <!-- JOB 1: SHEET GOODS (2D) -->
+    <div id="sheetGoodsSection" class="card">
+      <h2 style="color:var(--sky);">Sheet Goods <span class="section-pill sheet">2D Sheet Cutting</span></h2>
+      <p class="subtitle">Plywood, MDF, and sheet panels — grouped by thickness with scaled 2D guillotine cutting layouts so you can rip and cross-cut cleanly.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Qty</th>
+              <th>Material</th>
+              <th>Panel Size L &times; W &times; T (mm)</th>
+              <th>Parts Included</th>
+            </tr>
+          </thead>
+          <tbody id="sheetCuttingListBody"></tbody>
+        </table>
+      </div>
+
+      <h3>2D Sheet Cut Optimizer &amp; Diagrams</h3>
+      <div id="sheetOptimizerContainer"></div>
+    </div>
+
+    <!-- JOB 2: LINEAR TIMBER (1D) -->
+    <div id="linearTimberSection" class="card">
+      <h2>Linear Timber <span class="section-pill linear">1D Stock Lengths</span></h2>
+      <p class="subtitle">CLS, PSE, battens, worktops, and stick timber — multi-strategy packer optimizing for fewest lengths and longest reusable offcut.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Qty</th>
+              <th>Material</th>
+              <th>Cut Size L &times; W &times; T (mm)</th>
+              <th>Parts Included</th>
+            </tr>
+          </thead>
+          <tbody id="linearCuttingListBody"></tbody>
+        </table>
+      </div>
+
+      <h3>1D Stock-Length Cut Optimizer</h3>
+      <div id="linearOptimizerContainer"></div>
+    </div>
+  </div>
+
+  <!-- Page: Tools & Hardware -->
+  <div id="pageTools" class="hidden">
+    <div class="two-col">
+      <div class="card">
+        <h2>Tools Required</h2>
+        <ul id="toolsList" class="check-list"></ul>
+      </div>
+      <div class="card">
+        <h2>Fixings &amp; Hardware</h2>
+        <ul id="hardwareList" class="check-list"></ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Page: Step-by-Step 3D View -->
+  <div id="pageStep" class="step-grid hidden">
+    <div class="viewport-card">
+      <div id="stepBadge" class="step-number-badge">1</div>
+      <div class="legend-overlay">
+        <span><i class="swatch" style="background:#f59e0b;"></i>Add now</span>
+        <span><i class="swatch" style="background:#b08968;"></i>Built</span>
+        <span id="legendPreExisting" class="hidden"><i class="swatch" style="background:#64748b;"></i>Existing</span>
+        <span id="legendWall" class="hidden"><i class="swatch" style="background:#38bdf8; opacity:0.6;"></i>Wall</span>
+      </div>
+      <div id="canvasContainer"></div>
+      <div class="viewport-toolbar">
+        <div class="btn-row">
+          <button class="btn-sm" onclick="setCameraPreset('iso')">Iso</button>
+          <button class="btn-sm" onclick="setCameraPreset('front')">Front</button>
+          <button class="btn-sm" onclick="setCameraPreset('side')">Side</button>
+          <button class="btn-sm" onclick="setCameraPreset('top')">Top</button>
+          <button id="btnExplode" class="btn-sm" onclick="toggleExplode()">Explode: Off</button>
+          <button id="btnWall" class="btn-sm" onclick="toggleWall()">Wall: Off</button>
+        </div>
+        <span class="viewport-hint">Drag to rotate &middot; Scroll/Pinch to zoom</span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:0;">
+      <h2 id="stepTitle"></h2>
+      <div class="lego-parts-box">
+        <div class="lego-parts-title">Pieces Needed for This Step</div>
+        <div id="stepPartsList"></div>
+      </div>
+      <p id="stepDescription" style="font-size:0.94rem; overflow-wrap:anywhere; word-break:break-word;"></p>
+      <div id="stepHardwareBox" class="subtitle" style="margin-top:10px; margin-bottom:0;"></div>
+      <div id="stepTip" class="tip-box hidden"></div>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,10 @@
+# Local Apps Script project link & credentials (do not commit)
+.clasp.json
+.clasprc.json
+client_secret*.json
+
+# Local exported backups & OS/editor clutter
+*backup*.json
+node_modules/
+.DS_Store
+Thumbs.db
