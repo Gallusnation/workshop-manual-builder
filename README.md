@@ -48,6 +48,17 @@ Each user deploys their own copy into their own Google account. Saved blueprints
    - Set **Execute as: Me** and **Who has access: Only myself** (or **Anyone** if sharing with a household partner; if a partner hits a multi-account browser error, try Incognito or share the script file with them as a Viewer).
    - Bookmark your `/exec` URL on desktop and mobile.
 
+## Creating New Plans (Blueprint JSON)
+
+New builds are imported as validated JSON blueprints:
+
+1. Open your deployed web app and click **Copy Gemini Prompt** on the start screen.
+2. Paste the prompt into Gemini (or your preferred AI assistant) and describe what you want to build, including timber profiles and overall dimensions.
+3. Paste the generated JSON back into the app and click **Validate & Build Manual**.
+4. If the validator flags any span, overhang, collision, or support errors, click **Copy Error Report for Gemini** and paste it back to get a corrected blueprint.
+
+For full field definitions, coordinate conventions, validator constraints (`fitsBetween`, `overhang`, `anchoredTo`), and a minimal working example, see [`BLUEPRINT_SCHEMA.md`](BLUEPRINT_SCHEMA.md).
+
 ## Pulling Future Updates
 
 Because your blueprints and offcuts are stored in `ScriptProperties` rather than inside the code files, updating code preserves your saved data:
